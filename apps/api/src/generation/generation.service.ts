@@ -53,9 +53,17 @@ function isPrismaKnownError(error: unknown, code: string): boolean {
   );
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+/** Our own timeout: proves nothing about whether Redis accepted the job. */
+export class QueueAddTimeoutError extends Error {
+  constructor() {
+    super('queue.add timeout');
+    this.name = 'QueueAddTimeoutError';
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), ms);
+    const timer = setTimeout(() => reject(new QueueAddTimeoutError()), ms);
     timer.unref?.();
     promise.then(
       (value) => {
@@ -68,6 +76,39 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
       },
     );
   });
+}
+
+/**
+ * True only when the error proves the job was NOT accepted by Redis.
+ *
+ * - Our own timeout is always uncertain (the command may still be in flight).
+ * - A connection that never became ready (refused / DNS / closed before ready)
+ *   proves the command was still in the offline queue and was rejected.
+ * - Any other error (including max-retries-after-send) is treated as uncertain
+ *   so we never fail a generation that might still be enqueued.
+ */
+export function isDefinitiveQueueRejection(error: unknown): boolean {
+  if (error instanceof QueueAddTimeoutError) return false;
+  if (!error) return false;
+  const err = error as { code?: unknown; name?: unknown; message?: unknown };
+  const code = typeof err.code === 'string' ? err.code : '';
+  const name = typeof err.name === 'string' ? err.name : '';
+  const message =
+    typeof err.message === 'string' ? err.message : String(error);
+
+  if (
+    code === 'ECONNREFUSED' ||
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENETUNREACH'
+  ) {
+    return true;
+  }
+  if (name === 'MaxRetriesPerRequestError') return false;
+  return /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|Connection is closed\.?/i.test(
+    message,
+  );
 }
 
 @Injectable()
@@ -160,9 +201,10 @@ export class GenerationService implements GenerationServiceInterface {
     //
     // Un timeout de queue.add() n'est PAS une preuve de rejet : Redis peut
     // avoir accepté le job pendant que la promesse n'était pas encore résolue.
-    // On ne marque FAILED que si la ligne est encore QUEUED. Si un worker l'a
-    // déjà réclamée/traitée, on renvoie un succès idempotent.
-    let enqueueError: unknown = null;
+    // Seul un rejet *définitif* (connexion refusée avant envoi) autorise un
+    // 503 + FAILED. Toute issue incertaine laisse la ligne QUEUED : elle reste
+    // récupérable par le réconciliateur périodique du worker (jobId déterministe
+    // === generationId, donc ré-ajout idempotent).
     try {
       await withTimeout(
         this.generationQueue.add(
@@ -175,35 +217,18 @@ export class GenerationService implements GenerationServiceInterface {
           },
         ),
         QUEUE_ADD_TIMEOUT_MS,
-        'queue.add timeout',
       );
     } catch (error) {
-      enqueueError = error;
-    }
-
-    if (enqueueError !== null) {
-      // Un timeout n'est pas une preuve de rejet. Si Redis a effectivement
-      // accepté le job (jobId == generation.id), on ne doit jamais renvoyer
-      // 503 pour une génération encore exécutable.
-      let acceptedByRedis = false;
-      try {
-        const existingJob = await this.generationQueue.getJob(generation.id);
-        acceptedByRedis = existingJob !== null && existingJob !== undefined;
-      } catch {
-        acceptedByRedis = false;
-      }
-
-      if (acceptedByRedis) {
-        const current = await this.prisma.generation.findUnique({
-          where: { id: generation.id },
-          select: { status: true },
-        });
+      if (!isDefinitiveQueueRejection(error)) {
+        // Incertain : Redis a peut-être accepté le job. Ne jamais marquer
+        // FAILED une génération potentiellement exécutable.
         return {
           generationId: generation.id,
-          status: (current?.status ?? GenerationStatus.QUEUED) as GenerationStatus,
+          status: GenerationStatus.QUEUED,
         };
       }
 
+      // Rejet définitif : on peut sûrement échouer la ligne et renvoyer 503.
       const changed = await this.markQueueUnavailable(generation.id);
       if (changed === 0) {
         const current = await this.prisma.generation.findUnique({
@@ -214,13 +239,20 @@ export class GenerationService implements GenerationServiceInterface {
           current &&
           (current.status === GenerationStatus.PROCESSING_LLM ||
             current.status === GenerationStatus.PROCESSING_RENDER ||
-            current.status === GenerationStatus.COMPLETED)
+            current.status === GenerationStatus.COMPLETED ||
+            current.status === GenerationStatus.FAILED)
         ) {
           return {
             generationId: generation.id,
             status: current.status as GenerationStatus,
           };
         }
+        // Impossible de prouver que la ligne est terminale : rester
+        // récupérable plutôt que renvoyer 503 pour une génération exécutable.
+        return {
+          generationId: generation.id,
+          status: GenerationStatus.QUEUED,
+        };
       }
       throw new QueueUnavailableError();
     }
