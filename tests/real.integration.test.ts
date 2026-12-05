@@ -773,7 +773,8 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
       const immediate = await prisma.generation.findUnique({ where: { id } });
       expect(immediate?.status).toBe(GenerationStatus.QUEUED);
       expect(immediate?.error).toBeNull();
-      expect(await realQueue.getJob(id)).toBeNull();
+      // BullMQ getJob() resolves to undefined when the job is not yet visible.
+      expect(await realQueue.getJob(id)).toBeUndefined();
 
       const terminal = await waitForTerminal(id, 30_000);
       expect(terminal.status).toBe(GenerationStatus.COMPLETED);

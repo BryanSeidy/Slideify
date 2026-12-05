@@ -6,11 +6,15 @@
 is edited in place for M007.1. The file keeps its original migration name so no
 new migration-history entry is introduced.
 
-The file now has explicit `BEGIN;` / `COMMIT;` boundaries. Prisma 5 executes a
-migration file with a single PostgreSQL simple-query batch; the explicit
-boundaries make the whole migration atomic regardless of how the driver groups
-statements. If any reconciliation, delete, backfill, constraint or index
-creation fails, PostgreSQL rolls back every preceding statement in the file.
+The file now has explicit `BEGIN;` / `COMMIT;` boundaries around every mutating
+statement. Prisma 5 executes a migration file with a single PostgreSQL
+simple-query batch; the explicit boundaries make the mutating section atomic
+regardless of how the driver groups statements. If any reconciliation, delete,
+backfill, constraint or index creation fails, PostgreSQL rolls back every
+preceding mutation in the file. The two read-only guards (reference collision,
+invalid debit amount) run *before* `BEGIN;` so they abort before any mutation
+and let Prisma surface the real error instead of a follow-up "transaction is
+aborted".
 
 ## Environments inspected
 
@@ -49,6 +53,8 @@ command against PostgreSQL:
   references are inserted, then M007 is applied and the resulting data and DB
   objects are verified;
 - failure fixtures: invalid historical debit amounts and adversarial reference
-  collisions make `migrate deploy` fail, and the test verifies that all earlier
-  updates/deletes were rolled back and that no M007 index or constraint was
-  left behind.
+  collisions are rejected by read-only guards that run before any mutation, and
+  the test verifies that `migrate deploy` fails, data is untouched, and no M007
+  index, constraint or column was left behind. All mutating statements remain
+  inside the explicit `BEGIN;`/`COMMIT;` block, so an unexpected failure still
+  rolls the whole section back.

@@ -10,8 +10,10 @@
  *  2. upgrade         → only the two previous migrations are applied, then
  *                       historical duplicates / missing references are inserted
  *                       before M007 runs; data + DB objects are verified;
- *  3. invalid debit   → M007 aborts and EVERY earlier statement rolls back;
- *  4. reference clash → M007 aborts and EVERY earlier statement rolls back.
+ *  3. invalid debit   → M007 aborts before any mutation, leaving data and
+ *                       schema untouched;
+ *  4. reference clash → M007 aborts before any mutation, leaving data and
+ *                       schema untouched.
  *
  * Requires DATABASE_URL to point at a reachable PostgreSQL server whose user
  * may CREATE SCHEMA (true for the CI `postgres:16` service, where the service
@@ -580,7 +582,8 @@ describe('M007.1 — real prisma migrate deploy (PostgreSQL)', () => {
       ).toBe(false);
       expect(await referenceNullability(ctx)).toBe('YES');
 
-      // Reconciliation and backfill were rolled back too.
+      // The guard aborts before any mutation: duplicates and NULL references
+      // are untouched, and no M007 object was created.
       const active = await ctx.client.$queryRawUnsafe<Array<{ id: string; status: string }>>(
         `SELECT "id","status" FROM ${table(ctx.schema, 'Generation')}
          WHERE "userId" = 'user_rollback' ORDER BY "id"`,
