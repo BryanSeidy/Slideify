@@ -23,7 +23,16 @@ import { MockProvider } from '@slideify/llm';
 import { AppModule } from '../apps/api/src/app.module';
 import { HttpExceptionFilter } from '../apps/api/src/common/errors/http-exception.filter';
 import { processGeneration } from '../apps/worker/src/processor';
-import { reapStaleGenerations, main as startProductionWorker } from '../apps/worker/src/index';
+import {
+  reapStaleGenerations,
+  reconcileQueuedGenerations,
+  main as startProductionWorker,
+} from '../apps/worker/src/index';
+import {
+  acquireForProcessing,
+  resetForRetry,
+  STALE_PROCESSING_MS,
+} from '../apps/worker/src/claim';
 
 const PREFIX = config.apiPrefix || '/api';
 const SOURCE_TEXT = Array.from(
@@ -144,6 +153,22 @@ function startTestWorker(seenPayloads: unknown[] = []): Worker {
     },
     { connection: REDIS, concurrency: 1 }, // UN seul consommateur (invariant M006)
   );
+}
+
+/** Build a real Nest app whose queue provider is replaced by a test proxy. */
+async function createAppWithQueue(queueValue: unknown): Promise<INestApplication> {
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+    .overrideProvider(getQueueToken('generation'))
+    .useValue(queueValue)
+    .compile();
+  const { json, urlencoded } = require('express');
+  const nestApp = moduleRef.createNestApplication();
+  nestApp.setGlobalPrefix(PREFIX);
+  nestApp.use(json({ limit: '100kb' }));
+  nestApp.use(urlencoded({ extended: true, limit: '100kb' }));
+  nestApp.useGlobalFilters(new HttpExceptionFilter());
+  await nestApp.listen(0);
+  return nestApp;
 }
 
 describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', () => {
@@ -714,5 +739,149 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
       await brokenApp.close();
       await realQueue.close();
     }
+  });
+
+  it('queue : scénario C - add retardé avant visibilité -> 201, reste QUEUED puis COMPLETED', async () => {
+    const user = await registerUser(app, baseUrl);
+    const realQueue = new Queue('generation', { connection: REDIS });
+    // The command does not reach Redis until AFTER the API timeout. The API
+    // must keep the generation recoverable (QUEUED) instead of failing it.
+    const lateVisibilityQueue = new Proxy(realQueue, {
+      get(target, prop) {
+        if (prop === 'add') {
+          return async (...args: any[]) => {
+            // 5s: well after the 2s API timeout, leaving a wide, load-safe
+            // window in which the row must still be QUEUED and jobless.
+            await new Promise((resolve) => setTimeout(resolve, 5000));
+            return (target as any).add(...args);
+          };
+        }
+        return (target as any)[prop];
+      },
+    });
+    const lateApp = await createAppWithQueue(lateVisibilityQueue);
+    const handle = await startProductionWorker({ reconcileIntervalMs: 60_000 });
+    try {
+      const result = await call(await lateApp.getUrl(), 'POST', '/generations', {
+        token: user.token,
+        body: { sourceText: SOURCE_TEXT },
+      });
+      expect(result.status).toBe(201);
+      const id = result.body.generationId as string;
+
+      // API timeout already happened (2s) but Redis visibility is at 2.5s.
+      const immediate = await prisma.generation.findUnique({ where: { id } });
+      expect(immediate?.status).toBe(GenerationStatus.QUEUED);
+      expect(immediate?.error).toBeNull();
+      expect(await realQueue.getJob(id)).toBeNull();
+
+      const terminal = await waitForTerminal(id, 30_000);
+      expect(terminal.status).toBe(GenerationStatus.COMPLETED);
+      expect(terminal.error).toBeNull();
+      const final = await prisma.generation.findUnique({ where: { id } });
+      expect(final?.status).toBe(GenerationStatus.COMPLETED);
+      expect(final?.error).toBeNull();
+      expect(
+        await prisma.creditTransaction.count({
+          where: { userId: user.userId, type: CreditTransactionType.GENERATION_DEBIT },
+        }),
+      ).toBe(1);
+    } finally {
+      await handle.close();
+      await lateApp.close();
+      await realQueue.close();
+    }
+  });
+
+  it('queue : réconciliation PÉRIODIQUE ré-enfile une ligne QUEUED jamais visible, idempotente', async () => {
+    const user = await registerUser(app, baseUrl);
+    const handle = await startProductionWorker({ reconcileIntervalMs: 300 });
+    try {
+      // Let the boot pass finish first. Everything from here is recovered by
+      // the periodic pass only (never by startup reconciliation).
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+
+      // The boot pass finished before this row existed, so only the periodic
+      // pass can enqueue it.
+      const generation = await prisma.generation.create({
+        data: {
+          userId: user.userId,
+          sourceText: SOURCE_TEXT,
+          status: GenerationStatus.QUEUED,
+        },
+      });
+
+      const terminal = await waitForTerminal(generation.id, 20_000);
+      expect(terminal.status).toBe(GenerationStatus.COMPLETED);
+
+      // Deterministic jobId: one job, and repeated reconciliation is a no-op.
+      const job = await handle.queue.getJob(generation.id);
+      expect(job).toBeDefined();
+      await reconcileQueuedGenerations(handle.queue);
+      await reconcileQueuedGenerations(handle.queue);
+
+      expect(
+        await prisma.creditTransaction.count({
+          where: {
+            userId: user.userId,
+            type: CreditTransactionType.GENERATION_DEBIT,
+            reference: `generation:${generation.id}`,
+          },
+        }),
+      ).toBe(1);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('fencing BDD : deux reclaimers concurrents -> un propriétaire, tokens étrangers inopérants', async () => {
+    const user = await registerUser(app, baseUrl);
+    const generation = await prisma.generation.create({
+      data: {
+        userId: user.userId,
+        sourceText: SOURCE_TEXT,
+        status: GenerationStatus.PROCESSING_LLM,
+        startedAt: new Date(Date.now() - STALE_PROCESSING_MS - 60_000),
+      },
+    });
+
+    const [a, b] = await Promise.all([
+      acquireForProcessing(prisma as never, generation.id),
+      acquireForProcessing(prisma as never, generation.id),
+    ]);
+    const winners = [a, b].filter(
+      (result): result is { outcome: 'claimed'; claimToken: string } =>
+        result.outcome === 'claimed',
+    );
+    expect(winners).toHaveLength(1);
+    expect([a, b].filter((result) => result.outcome === 'skip-busy')).toHaveLength(1);
+
+    const owner = winners[0].claimToken;
+    const row = await prisma.generation.findUnique({ where: { id: generation.id } });
+    expect(row?.status).toBe(GenerationStatus.PROCESSING_LLM);
+    expect(row?.claimToken).toBe(owner);
+
+    // A non-owner token can neither reset the claim nor fail the generation.
+    await expect(resetForRetry(prisma as never, generation.id, 'foreign-token')).resolves.toBe(
+      false,
+    );
+    const hijack = await prisma.generation.updateMany({
+      where: {
+        id: generation.id,
+        status: GenerationStatus.PROCESSING_LLM,
+        claimToken: 'foreign-token',
+      },
+      data: { status: GenerationStatus.FAILED, error: 'HIJACKED' },
+    });
+    expect(hijack.count).toBe(0);
+    const untouched = await prisma.generation.findUnique({ where: { id: generation.id } });
+    expect(untouched?.status).toBe(GenerationStatus.PROCESSING_LLM);
+    expect(untouched?.claimToken).toBe(owner);
+
+    // The exact owner token can release the claim back to QUEUED.
+    await expect(resetForRetry(prisma as never, generation.id, owner)).resolves.toBe(true);
+    const released = await prisma.generation.findUnique({ where: { id: generation.id } });
+    expect(released?.status).toBe(GenerationStatus.QUEUED);
+    expect(released?.claimToken).toBeNull();
   });
 });
