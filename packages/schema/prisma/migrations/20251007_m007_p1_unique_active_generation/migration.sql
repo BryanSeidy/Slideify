@@ -1,5 +1,19 @@
 -- M007.1 — Migration safety and idempotency repair.
--- Applied by Prisma Migrate as a single transaction on PostgreSQL.
+--
+-- Prisma 5 `migrate deploy` sends this file as a single PostgreSQL simple-query
+-- batch. PostgreSQL wraps a multi-statement simple query in an implicit
+-- transaction, but we make the boundary explicit so atomicity does not depend
+-- on driver semantics: any failure below aborts every reconciliation, delete,
+-- backfill, constraint and index in this file.
+--
+-- History note: this migration has only ever been applied to ephemeral CI
+-- databases (recreated on every workflow run). No persistent/shared database
+-- is configured in this repository and local DATABASE_URL is unset, so editing
+-- the file in place is safe. If a persistent environment were found to have
+-- applied the previous version, this file MUST be left untouched and a forward
+-- corrective migration added instead (see docs/m007-migration-safety.md).
+
+BEGIN;
 
 -- 0. Reconcile historical duplicate ACTIVE generations before creating the
 --    partial unique index. Deterministic winner:
@@ -33,6 +47,7 @@ SET "status" = 'FAILED',
 WHERE "id" IN (SELECT "id" FROM ranked WHERE rn > 1);
 
 -- Reconcile duplicate user_activated events before enforcing one per actor.
+-- The earliest event (createdAt, then id) is the canonical one.
 WITH ranked AS (
   SELECT
     "id",
@@ -48,6 +63,9 @@ DELETE FROM "GenerationEvent"
 WHERE "id" IN (SELECT "id" FROM ranked WHERE rn > 1);
 
 -- 1. Detect adversarial reference collisions before any backfill.
+--    A NULL/empty reference proposes a deterministic legacy value; if an
+--    existing non-empty reference already uses that value for the same
+--    (userId, type), abort instead of creating a duplicate ledger key.
 DO $$
 DECLARE collision_count integer;
 BEGIN
@@ -106,16 +124,23 @@ ALTER TABLE "CreditTransaction" DROP CONSTRAINT IF EXISTS "Credit_debit_referenc
 ALTER TABLE "CreditTransaction" ADD CONSTRAINT "Credit_debit_reference_check"
   CHECK (NOT ("type" = 'GENERATION_DEBIT' AND ("reference" IS NULL OR "reference" = '')));
 
--- 5. One active generation per user.
+-- 5. Dedicated fencing token for worker ownership (M007.1). The column is
+--    nullable for historical terminal rows; every live claim writes a new
+--    unique token and all state transitions are conditional on it.
+ALTER TABLE "Generation" ADD COLUMN "claimToken" TEXT;
+
+-- 6. One active generation per user.
 CREATE UNIQUE INDEX IF NOT EXISTS "Generation_userId_active_unique"
   ON "Generation"("userId")
   WHERE "status" IN ('QUEUED', 'PROCESSING_LLM', 'PROCESSING_RENDER');
 
--- 6. One user_activated event per actor.
+-- 7. One user_activated event per actor.
 CREATE UNIQUE INDEX IF NOT EXISTS "GenerationEvent_actorId_user_activated_unique"
   ON "GenerationEvent"("actorId")
   WHERE "name" = 'user_activated';
 
--- 7. Reaper support.
+-- 8. Reaper support.
 CREATE INDEX IF NOT EXISTS "Generation_status_createdAt_idx"
   ON "Generation"("status", "createdAt");
+
+COMMIT;
