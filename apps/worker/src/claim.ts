@@ -1,17 +1,21 @@
+import { randomUUID } from 'node:crypto';
 import { GenerationStatus } from '@slideify/shared';
 
 /**
- * Single-consumer claim + retry policy for the generation queue (M004.2 P0#2).
+ * Single-consumer claim + retry policy for the generation queue (M004.2 P0#2,
+ * hardened in M007.1).
  *
  * Invariant kept: at most one worker owns a generation at a time.
  * - First delivery claims QUEUED -> PROCESSING_LLM atomically (updateMany, count === 1).
- * - A BullMQ retry after a *transient* failure finds the generation back in QUEUED
- *   (the worker resets it before rethrowing), so the retry really re-executes.
- * - A redelivery finding a *fresh* PROCESSING_* state is skipped: another worker
- *   (or the same job still running) owns it.
- * - A redelivery finding a *stale* PROCESSING_* state (worker died without
- *   resetting) may reclaim it — BullMQ only redelivers after the lock is lost,
- *   so the previous owner is gone.
+ * - A stale PROCESSING_* state (worker died without resetting) is reclaimed by
+ *   a compare-and-swap on the exact previous status AND startedAt. BullMQ only
+ *   redelivers after the lock is lost, so the previous owner is gone.
+ * - Every successful claim writes a fresh, unique `claimToken`. The token is
+ *   generated *before* the CAS and only returned when the CAS matches; a
+ *   claimant never re-reads a token from the row and assumes ownership.
+ * - Every later state transition (QUEUED retry reset, FAILED, COMPLETED) is
+ *   conditional on that exact token, so an expired/stale worker cannot alter a
+ *   newer attempt.
  */
 
 export const MAX_ATTEMPTS = 3;
@@ -25,62 +29,118 @@ export const GENERATION_TIMEOUT_MS = 90_000;
 export interface ClaimRecord {
   status: string;
   startedAt: Date | null;
+  claimToken: string | null;
 }
 
 export interface ClaimDb {
   generation: {
     updateMany(args: {
-      where: { id: string; status?: string | { in: string[] }; startedAt?: Date | null };
-      data: { status: string; startedAt?: Date | null };
+      where: {
+        id: string;
+        status?: string | { in: string[] };
+        startedAt?: Date | null;
+        claimToken?: string | null;
+      };
+      data: {
+        status?: string;
+        startedAt?: Date | null;
+        claimToken?: string | null;
+        error?: string | null;
+        completedAt?: Date | null;
+      };
     }): Promise<{ count: number }>;
     findUnique(args: { where: { id: string } }): Promise<ClaimRecord | null>;
   };
 }
 
-export type AcquireOutcome = 'claimed' | 'skip-missing' | 'skip-terminal' | 'skip-busy';
+export type ClaimSkipReason = 'skip-missing' | 'skip-terminal' | 'skip-busy';
+
+export type AcquireResult =
+  | { outcome: 'claimed'; claimToken: string }
+  | { outcome: ClaimSkipReason };
 
 const TERMINAL = new Set<string>([GenerationStatus.COMPLETED, GenerationStatus.FAILED]);
 
-const PROCESSING = new Set<string>([GenerationStatus.PROCESSING_LLM, GenerationStatus.PROCESSING_RENDER]);
+const PROCESSING = new Set<string>([
+  GenerationStatus.PROCESSING_LLM,
+  GenerationStatus.PROCESSING_RENDER,
+]);
+
+/** Fencing token for one processing attempt. Generated before the CAS. */
+export function makeClaimToken(): string {
+  return randomUUID();
+}
 
 export async function acquireForProcessing(
   db: ClaimDb,
   generationId: string,
   staleMs: number = STALE_PROCESSING_MS,
   now: number = Date.now(),
-): Promise<AcquireOutcome> {
+): Promise<AcquireResult> {
+  // First delivery: QUEUED -> PROCESSING_LLM. The token is created locally
+  // before the CAS, so only the winner of the atomic update ever owns it.
+  const initialToken = makeClaimToken();
   const claimed = await db.generation.updateMany({
     where: { id: generationId, status: GenerationStatus.QUEUED },
-    data: { status: GenerationStatus.PROCESSING_LLM, startedAt: new Date(now) },
+    data: {
+      status: GenerationStatus.PROCESSING_LLM,
+      startedAt: new Date(now),
+      claimToken: initialToken,
+    },
   });
-  if (claimed.count === 1) return 'claimed';
+  if (claimed.count === 1) return { outcome: 'claimed', claimToken: initialToken };
 
   const current = await db.generation.findUnique({ where: { id: generationId } });
-  if (!current) return 'skip-missing';
-  if (TERMINAL.has(current.status)) return 'skip-terminal';
+  if (!current) return { outcome: 'skip-missing' };
+  if (TERMINAL.has(current.status)) return { outcome: 'skip-terminal' };
 
-  if (PROCESSING.has(current.status) && current.startedAt) {
-    const age = now - new Date(current.startedAt).getTime();
-    if (age > staleMs) {
+  if (PROCESSING.has(current.status)) {
+    const startedAtMs = current.startedAt ? new Date(current.startedAt).getTime() : null;
+    const stale = startedAtMs === null || now - startedAtMs > staleMs;
+    if (stale) {
+      // CAS on the exact previous status and startedAt snapshot. Two stale
+      // reclaimers that read the same snapshot: only one CAS can match, the
+      // other observes count 0 and backs off.
+      const staleToken = makeClaimToken();
       const reclaimed = await db.generation.updateMany({
-        where: { id: generationId, status: current.status },
-        data: { status: GenerationStatus.PROCESSING_LLM, startedAt: new Date(now) },
+        where: {
+          id: generationId,
+          status: current.status,
+          startedAt: current.startedAt,
+        },
+        data: {
+          status: GenerationStatus.PROCESSING_LLM,
+          startedAt: new Date(now),
+          claimToken: staleToken,
+        },
       });
-      return reclaimed.count === 1 ? 'claimed' : 'skip-busy';
+      return reclaimed.count === 1
+        ? { outcome: 'claimed', claimToken: staleToken }
+        : { outcome: 'skip-busy' };
     }
   }
-  return 'skip-busy';
+
+  return { outcome: 'skip-busy' };
 }
 
 /**
- * Release a PROCESSING_LLM claim back to QUEUED so a BullMQ retry can re-claim it.
- * Conditional: if the row is no longer PROCESSING_LLM (e.g. completed
- * concurrently), it is left untouched and false is returned.
+ * Release a PROCESSING_LLM claim back to QUEUED so a BullMQ retry can re-claim
+ * it. Strictly conditional on the exact claim token: if the row was reclaimed
+ * by a newer attempt (or completed concurrently), it is left untouched and
+ * false is returned.
  */
-export async function resetForRetry(db: ClaimDb, generationId: string): Promise<boolean> {
+export async function resetForRetry(
+  db: ClaimDb,
+  generationId: string,
+  claimToken: string,
+): Promise<boolean> {
   const reset = await db.generation.updateMany({
-    where: { id: generationId, status: GenerationStatus.PROCESSING_LLM },
-    data: { status: GenerationStatus.QUEUED, startedAt: null },
+    where: {
+      id: generationId,
+      status: GenerationStatus.PROCESSING_LLM,
+      claimToken,
+    },
+    data: { status: GenerationStatus.QUEUED, startedAt: null, claimToken: null },
   });
   return reset.count === 1;
 }

@@ -95,6 +95,11 @@ export type ProcessOutcome = 'completed' | 'failed' | 'skipped';
  * - 'failed'  : semantic error or exhausted retries, FAILED persisted.
  * - throws    : transient error while retries remain (BullMQ redelivers after
  *               the generation has been reset to QUEUED).
+ *
+ * Ownership is fenced with `claimToken`: the token returned by the claim is the
+ * ONLY value accepted by every later state transition. A stale worker whose
+ * attempt was reclaimed can therefore never reset, fail or complete a newer
+ * attempt.
  */
 export async function processGeneration(
   db: PrismaClient,
@@ -105,6 +110,13 @@ export async function processGeneration(
   const now = input.now ?? Date.now;
   const budgetMs = input.budgetMs ?? GENERATION_TIMEOUT_MS;
   const attemptStartedAt = now();
+
+  const remainingBudgetMs = () => budgetMs - (now() - attemptStartedAt);
+  const checkBudget = () => {
+    if (remainingBudgetMs() <= 0) {
+      throw new Error('TIMEOUT');
+    }
+  };
 
   if (!generationId || typeof generationId !== 'string') {
     logger.error('Poison job: missing generationId, abandoning without retry');
@@ -117,18 +129,15 @@ export async function processGeneration(
     STALE_PROCESSING_MS,
     attemptStartedAt,
   );
-  if (acquired !== 'claimed') {
-    logger.info(`Generation ${generationId} not claimed (${acquired}), skipping (idempotent)`);
+  if (acquired.outcome !== 'claimed') {
+    logger.info(`Generation ${generationId} not claimed (${acquired.outcome}), skipping (idempotent)`);
     return 'skipped';
   }
 
-  logger.info(`Processing generation job ${generationId}`);
+  // Exact ownership token for this attempt. Never re-read from the row.
+  const claimToken = acquired.claimToken;
 
-  const checkBudget = () => {
-    if (now() - attemptStartedAt > budgetMs) {
-      throw new Error('TIMEOUT');
-    }
-  };
+  logger.info(`Processing generation job ${generationId}`);
 
   const settleOrRetryTransient = async (
     error: unknown,
@@ -136,30 +145,34 @@ export async function processGeneration(
   ): Promise<'terminal' | 'settled'> => {
     const message = error instanceof Error ? error.message : String(error);
     if (shouldRetry(attemptsMade, maxAttempts)) {
-      const reset = await resetForRetry(db as never, generationId);
+      const reset = await resetForRetry(db as never, generationId, claimToken);
       if (!reset) {
-        logger.info(`Generation ${generationId} settled concurrently, skipping retry`);
+        logger.info(`Generation ${generationId} settled/reclaimed concurrently, skipping retry`);
         return 'settled';
       }
       throw error;
     }
     logger.error(`Attempts exhausted for ${generationId}, marking FAILED: ${message}`);
     const updated = await db.generation.updateMany({
-      where: { id: generationId, status: GenerationStatus.PROCESSING_LLM, startedAt: fencingStartedAt },
+      where: {
+        id: generationId,
+        status: GenerationStatus.PROCESSING_LLM,
+        claimToken,
+      },
       data: { status: GenerationStatus.FAILED, error: terminalCode },
     });
     if (updated.count === 0) {
-      logger.info(`Generation ${generationId} settled concurrently, skipping retry`);
+      logger.info(`Generation ${generationId} settled/reclaimed concurrently, skipping retry`);
       return 'settled';
     }
     return 'terminal';
   };
 
-  let generation: { id: string; userId: string; sourceText: string; startedAt: Date | null } | null;
+  let generation: { id: string; userId: string; sourceText: string } | null;
   try {
     generation = await db.generation.findUnique({
       where: { id: generationId },
-      select: { id: true, userId: true, sourceText: true, startedAt: true },
+      select: { id: true, userId: true, sourceText: true },
     });
   } catch (error) {
     const outcome = await settleOrRetryTransient(error, 'LLM_ERROR');
@@ -170,13 +183,18 @@ export async function processGeneration(
     return 'skipped';
   }
   const sourceText: string = generation.sourceText;
-  const fencingStartedAt = generation.startedAt ?? new Date(attemptStartedAt);
 
   // --- Étape LLM ---
   let llmRaw: unknown;
   const generateWithBudget = async () => {
+    // The budget is GLOBAL to the attempt: the invalid-JSON retry never gets a
+    // fresh full budget. Remaining time is recomputed before every call and
+    // the AbortController fires at the attempt deadline.
+    const remaining = remainingBudgetMs();
+    if (remaining <= 0) throw new Error('TIMEOUT');
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), budgetMs);
+    const timer = setTimeout(() => controller.abort(), remaining);
     timer.unref?.();
     try {
       return await llm.generate(sourceText, { signal: controller.signal });
@@ -195,15 +213,31 @@ export async function processGeneration(
       message.includes('Invalid JSON simulated');
 
     if (invalidJson) {
-      // D-14 : exactement un retry de génération, à l'intérieur du job.
+      // D-14 : exactement un retry de génération, à l'intérieur du job, et
+      // dans le budget global restant (jamais un nouveau budget complet).
       logger.info(`Invalid JSON for ${generationId}, single silent retry`);
       try {
         llmRaw = await generateWithBudget();
         checkBudget();
       } catch (retryError) {
+        const retryMessage =
+          retryError instanceof Error ? retryError.message : String(retryError);
+        const budgetOrTimeout =
+          remainingBudgetMs() <= 0 ||
+          retryMessage === 'TIMEOUT' ||
+          isTransientError(retryError);
+        if (budgetOrTimeout) {
+          logger.error(`Global attempt budget/transient failure for ${generationId} during JSON retry`);
+          const outcome = await settleOrRetryTransient(retryError, 'TIMEOUT');
+          return outcome === 'settled' ? 'skipped' : 'failed';
+        }
         logger.error(`LLM JSON retry failed for ${generationId}`);
         await db.generation.updateMany({
-          where: { id: generationId, status: GenerationStatus.PROCESSING_LLM, startedAt: fencingStartedAt },
+          where: {
+            id: generationId,
+            status: GenerationStatus.PROCESSING_LLM,
+            claimToken,
+          },
           data: { status: GenerationStatus.FAILED, error: 'INVALID_RESPONSE' },
         });
         return 'failed';
@@ -214,7 +248,11 @@ export async function processGeneration(
     } else {
       logger.error(`LLM error for ${generationId}: ${message}`);
       await db.generation.updateMany({
-        where: { id: generationId, status: GenerationStatus.PROCESSING_LLM, startedAt: fencingStartedAt },
+        where: {
+          id: generationId,
+          status: GenerationStatus.PROCESSING_LLM,
+          claimToken,
+        },
         data: { status: GenerationStatus.FAILED, error: 'LLM_ERROR' },
       });
       return 'failed';
@@ -228,7 +266,11 @@ export async function processGeneration(
     const issues = parsed.error.issues.map((i) => i.path.join('.')).join(',');
     logger.error(`LLM validation failed for ${generationId}: ${issues}`);
     await db.generation.updateMany({
-      where: { id: generationId, status: GenerationStatus.PROCESSING_LLM, startedAt: fencingStartedAt },
+      where: {
+        id: generationId,
+        status: GenerationStatus.PROCESSING_LLM,
+        claimToken,
+      },
       data: { status: GenerationStatus.FAILED, error: 'MALFORMED_OUTPUT' },
     });
     return 'failed';
@@ -245,7 +287,11 @@ export async function processGeneration(
 
   if (slides.some((s) => !s.title || !s.body)) {
     await db.generation.updateMany({
-      where: { id: generationId, status: GenerationStatus.PROCESSING_LLM, startedAt: fencingStartedAt },
+      where: {
+        id: generationId,
+        status: GenerationStatus.PROCESSING_LLM,
+        claimToken,
+      },
       data: { status: GenerationStatus.FAILED, error: 'MALFORMED_OUTPUT' },
     });
     return 'failed';
@@ -258,13 +304,18 @@ export async function processGeneration(
     return outcome === 'settled' ? 'skipped' : 'failed';
   }
 
-  // --- Transaction de complétition unique : slides + COMPLETED + débit + event ---
+  // --- Transaction de complétion unique : slides + COMPLETED + débit + event ---
   try {
     await db.$transaction(async (tx) => {
-      // Passage conditionnel : une seconde complétion échoue et annule
-      // toute la transaction (pas de second débit, pas de second event).
+      // Passage conditionnel (id + token) : une seconde complétion ou un
+      // worker expiré échoue et annule toute la transaction (pas de second
+      // débit, pas de second event, pas d'écrasement d'un claim plus récent).
       const claimed = await tx.generation.updateMany({
-        where: { id: generationId, status: { in: COMPLETION_STATUSES }, startedAt: fencingStartedAt },
+        where: {
+          id: generationId,
+          claimToken,
+          status: { in: COMPLETION_STATUSES },
+        },
         data: { status: GenerationStatus.COMPLETED, completedAt: new Date() },
       });
       if (claimed.count !== 1) {
@@ -321,7 +372,7 @@ export async function processGeneration(
         logger.info(`Generation ${generationId} already completed (idempotent replay)`);
         return 'completed';
       }
-      logger.info(`Generation ${generationId} settled concurrently, skipping`);
+      logger.info(`Generation ${generationId} settled/reclaimed concurrently, skipping`);
       return 'skipped';
     }
 
@@ -343,14 +394,22 @@ export async function processGeneration(
       const slideCount = await db.slide.count({ where: { generationId } });
       if (current?.status === GenerationStatus.COMPLETED || (debit && slideCount > 0)) {
         await db.generation.updateMany({
-          where: { id: generationId, status: { in: COMPLETION_STATUSES }, startedAt: fencingStartedAt },
+          where: {
+            id: generationId,
+            claimToken,
+            status: { in: COMPLETION_STATUSES },
+          },
           data: { status: GenerationStatus.COMPLETED, completedAt: new Date() },
         });
         logger.info(`Generation ${generationId} already completed (idempotent replay)`);
         return 'completed';
       }
       await db.generation.updateMany({
-        where: { id: generationId, status: { in: COMPLETION_STATUSES }, startedAt: fencingStartedAt },
+        where: {
+          id: generationId,
+          claimToken,
+          status: { in: COMPLETION_STATUSES },
+        },
         data: { status: GenerationStatus.FAILED, error: 'IDEMPOTENCY_CONFLICT' },
       });
       return 'failed';
@@ -360,14 +419,22 @@ export async function processGeneration(
     if (isPrismaCode(error, 'P2002')) {
       logger.error(`Unrelated unique constraint violation for ${generationId}`);
       await db.generation.updateMany({
-        where: { id: generationId, status: { in: COMPLETION_STATUSES }, startedAt: fencingStartedAt },
+        where: {
+          id: generationId,
+          claimToken,
+          status: { in: COMPLETION_STATUSES },
+        },
         data: { status: GenerationStatus.FAILED, error: 'UNIQUE_CONSTRAINT_VIOLATION' },
       });
       return 'failed';
     }
     if (error instanceof InsufficientCreditsError) {
       await db.generation.updateMany({
-        where: { id: generationId, status: { in: COMPLETION_STATUSES }, startedAt: fencingStartedAt },
+        where: {
+          id: generationId,
+          claimToken,
+          status: { in: COMPLETION_STATUSES },
+        },
         data: { status: GenerationStatus.FAILED, error: 'NO_CREDITS' },
       });
       return 'failed';

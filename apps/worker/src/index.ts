@@ -15,8 +15,10 @@ export interface WorkerHandle {
 
 /** D-18 : plafond absolu de 5 min entre création et état terminal. */
 export const ABSOLUTE_CEILING_MS = 5 * 60 * 1000;
-/** Réconciliateur : tourne chaque minute. */
+/** Réconciliateur de générations bloquées : tourne chaque minute. */
 export const REAPER_INTERVAL_MS = 60 * 1000;
+/** Ré-enfilage des générations QUEUED : périodique, jamais uniquement au boot. */
+export const RECONCILE_INTERVAL_MS = 60 * 1000;
 
 const ACTIVE_STATUSES: GenerationStatus[] = [
   GenerationStatus.QUEUED,
@@ -71,6 +73,39 @@ export async function reapStaleGenerations(
 
 const logger = new Logger('worker');
 
+/** Bound one reconciliation add so a dead Redis cannot stall future passes. */
+const RECONCILE_ADD_TIMEOUT_MS = 2000;
+
+async function addWithTimeout(queue: Queue, generationId: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      queue.add(
+        'generation',
+        { generationId },
+        {
+          jobId: generationId,
+          attempts: MAX_ATTEMPTS,
+          backoff: { type: 'exponential', delay: 2000 },
+        },
+      ),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('reconcile queue.add timeout')),
+          RECONCILE_ADD_TIMEOUT_MS,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Idempotent: every add uses jobId === generationId, BullMQ refuses to create a
+ * second job with that id. Safe to run repeatedly and concurrently.
+ */
 export async function reconcileQueuedGenerations(queue: Queue): Promise<number> {
   const queued = await prisma.generation.findMany({
     where: { status: GenerationStatus.QUEUED },
@@ -80,16 +115,13 @@ export async function reconcileQueuedGenerations(queue: Queue): Promise<number> 
   let enqueued = 0;
   for (const generation of queued) {
     try {
-      await queue.add(
-        'generation',
-        { generationId: generation.id },
-        { jobId: generation.id, attempts: MAX_ATTEMPTS, backoff: { type: 'exponential', delay: 2000 } },
-      );
+      await addWithTimeout(queue, generation.id);
       enqueued += 1;
     } catch (error) {
-      // A job with the same deterministic jobId already exists: idempotent.
       const message = error instanceof Error ? error.message : String(error);
-      if (!/already exists|duplicate/i.test(message)) {
+      // A job with the same deterministic jobId already exists: idempotent.
+      // A timeout leaves the row QUEUED for the next periodic pass.
+      if (!/already exists|duplicate|timeout/i.test(message)) {
         logger.error(`Unable to reconcile queued generation ${generation.id}`, error as Error);
       }
     }
@@ -97,7 +129,12 @@ export async function reconcileQueuedGenerations(queue: Queue): Promise<number> 
   return enqueued;
 }
 
-export async function main(): Promise<WorkerHandle> {
+export interface WorkerMainOptions {
+  /** Test override: how often queued generations are re-enqueued. */
+  reconcileIntervalMs?: number;
+}
+
+export async function main(options: WorkerMainOptions = {}): Promise<WorkerHandle> {
   logger.info('Starting Slideify generation worker (M004: structured slides only, no rendering)...');
 
   // Fail before accepting jobs if a non-mock provider is configured but not
@@ -120,7 +157,23 @@ export async function main(): Promise<WorkerHandle> {
     },
   });
 
-  await reconcileQueuedGenerations(queue);
+  let reconciling = false;
+  const reconcile = () => {
+    if (reconciling) return;
+    reconciling = true;
+    void reconcileQueuedGenerations(queue)
+      .catch((error) => {
+        logger.error(`Queued-generation reconciliation error: ${error}`);
+      })
+      .finally(() => {
+        reconciling = false;
+      });
+  };
+
+  // Boot pass + periodic pass. Periodic is mandatory: an enqueue whose outcome
+  // was uncertain at API time may never have reached Redis, and only this
+  // reconciler can recover it. jobId === generationId makes re-adds idempotent.
+  reconcile();
 
   const worker = new Worker(
     'generation',
@@ -158,10 +211,15 @@ export async function main(): Promise<WorkerHandle> {
     });
   };
   const reaperInterval = setInterval(reaper, REAPER_INTERVAL_MS);
+  const reconcileInterval = setInterval(
+    reconcile,
+    options.reconcileIntervalMs ?? RECONCILE_INTERVAL_MS,
+  );
   const initialReaper = setTimeout(reaper, 5000);
 
   const close = async () => {
     clearInterval(reaperInterval);
+    clearInterval(reconcileInterval);
     clearTimeout(initialReaper);
     await worker.close();
     await queue.close();
