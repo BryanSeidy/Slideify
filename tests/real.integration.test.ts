@@ -741,6 +741,60 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
     }
   });
 
+  it('queue : perte de connexion après connexion établie pendant add() -> pas de 503, reste QUEUED', async () => {
+    const user = await registerUser(app, baseUrl);
+    const realQueue = new Queue('generation', { connection: REDIS });
+    await realQueue.waitUntilReady();
+    const client = await realQueue.client;
+    expect((client as { status?: string }).status).toBe('ready');
+
+    // The client is genuinely ready (real Redis connection established). The
+    // add() then fails with a connection-loss error. Acceptance is ambiguous:
+    // the error alone does not prove Redis never accepted the command.
+    const ambiguousLossQueue = new Proxy(realQueue, {
+      get(target, prop) {
+        if (prop === 'add') {
+          return async () => {
+            const err = new Error('Connection is closed.');
+            throw err;
+          };
+        }
+        return (target as any)[prop];
+      },
+    });
+
+    const lossApp = await createAppWithQueue(ambiguousLossQueue);
+    try {
+      const result = await call(await lossApp.getUrl(), 'POST', '/generations', {
+        token: user.token,
+        body: { sourceText: SOURCE_TEXT },
+      });
+
+      // Must not be a false 503: the command may have been accepted.
+      expect(result.status).toBe(201);
+      expect(result.body.status).toBe(GenerationStatus.QUEUED);
+      const id = result.body.generationId as string;
+
+      const row = await prisma.generation.findUnique({ where: { id } });
+      expect(row?.status).toBe(GenerationStatus.QUEUED);
+      expect(row?.error).toBeNull();
+
+      // Give any erroneous async transition a chance to surface; it must not.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const after = await prisma.generation.findUnique({ where: { id } });
+      expect(after?.status).toBe(GenerationStatus.QUEUED);
+      expect(after?.error).toBeNull();
+      expect(
+        await prisma.creditTransaction.count({
+          where: { userId: user.userId, type: CreditTransactionType.GENERATION_DEBIT },
+        }),
+      ).toBe(0);
+    } finally {
+      await lossApp.close();
+      await realQueue.close().catch(() => undefined);
+    }
+  });
+
   it('queue : scénario C - add retardé avant visibilité -> 201, reste QUEUED puis COMPLETED', async () => {
     const user = await registerUser(app, baseUrl);
     const realQueue = new Queue('generation', { connection: REDIS });

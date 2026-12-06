@@ -78,24 +78,24 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-/**
- * True only when the error proves the job was NOT accepted by Redis.
- *
- * - Our own timeout is always uncertain (the command may still be in flight).
- * - A connection that never became ready (refused / DNS / closed before ready)
- *   proves the command was still in the offline queue and was rejected.
- * - Any other error (including max-retries-after-send) is treated as uncertain
- *   so we never fail a generation that might still be enqueued.
- */
-export function isDefinitiveQueueRejection(error: unknown): boolean {
-  if (error instanceof QueueAddTimeoutError) return false;
+export interface QueueRejectionEvidence {
+  /**
+   * Whether the Redis client was ready (connection established) before queue.add()
+   * was attempted. When false, a connection-establishment error proves the command
+   * was never dispatched. When true, a connection-loss error is ambiguous: the
+   * command may have been accepted before the close was observed.
+   */
+  clientReadyBeforeAdd: boolean;
+}
+
+function isConnectionEstablishmentError(error: unknown): boolean {
   if (!error) return false;
   const err = error as { code?: unknown; name?: unknown; message?: unknown };
   const code = typeof err.code === 'string' ? err.code : '';
   const name = typeof err.name === 'string' ? err.name : '';
-  const message =
-    typeof err.message === 'string' ? err.message : String(error);
+  const message = typeof err.message === 'string' ? err.message : String(error);
 
+  if (name === 'MaxRetriesPerRequestError') return false;
   if (
     code === 'ECONNREFUSED' ||
     code === 'ENOTFOUND' ||
@@ -105,10 +105,33 @@ export function isDefinitiveQueueRejection(error: unknown): boolean {
   ) {
     return true;
   }
-  if (name === 'MaxRetriesPerRequestError') return false;
   return /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|Connection is closed\.?/i.test(
     message,
   );
+}
+
+/**
+ * True only when the error proves the job was NOT accepted by Redis.
+ *
+ * - Our own timeout is always uncertain (the command may still be in flight).
+ * - A connection-establishment error is definitive only when the client was NOT
+ *   ready before add() (the command was still in the offline queue and never
+ *   dispatched). The same error after a ready connection is ambiguous: Redis may
+ *   have accepted the command before the close/error was observed.
+ * - Any other error (including max-retries-after-send, socket reset) is
+ *   uncertain so we never fail a generation that might still be enqueued.
+ */
+export function isDefinitiveQueueRejection(
+  error: unknown,
+  evidence?: QueueRejectionEvidence,
+): boolean {
+  if (error instanceof QueueAddTimeoutError) return false;
+  if (!error) return false;
+  if (!isConnectionEstablishmentError(error)) return false;
+  // Without dispatch/readiness evidence, stay conservative: a raw connection
+  // error alone does not prove the command was never accepted by Redis.
+  if (!evidence) return false;
+  return evidence.clientReadyBeforeAdd === false;
 }
 
 @Injectable()
@@ -201,10 +224,45 @@ export class GenerationService implements GenerationServiceInterface {
     //
     // Un timeout de queue.add() n'est PAS une preuve de rejet : Redis peut
     // avoir accepté le job pendant que la promesse n'était pas encore résolue.
-    // Seul un rejet *définitif* (connexion refusée avant envoi) autorise un
-    // 503 + FAILED. Toute issue incertaine laisse la ligne QUEUED : elle reste
-    // récupérable par le réconciliateur périodique du worker (jobId déterministe
-    // === generationId, donc ré-ajout idempotent).
+    // Seul un rejet *définitif* autorise un 503 + FAILED: une erreur de
+    // connexion/établissement observée alors que le client Redis n'était jamais
+    // prêt (la commande n'a jamais été dispatchée). Toute issue incertaine
+    // (timeout, perte après connexion établie, max-retries, socket reset) laisse
+    // la ligne QUEUED : elle reste récupérable par le réconciliateur périodique
+    // du worker (jobId déterministe === generationId, donc ré-ajout idempotent).
+    let clientReadyBeforeAdd = false;
+    try {
+      const clientPromise = (
+        this.generationQueue as unknown as { client?: Promise<{ status?: string }> }
+      ).client;
+      if (clientPromise && typeof (clientPromise as Promise<unknown>).then === 'function') {
+        let client: { status?: string } | undefined;
+        let neverBecameReady = false;
+        try {
+          client = (await clientPromise) as { status?: string };
+        } catch {
+          // Promise rejected: the client never reached a ready state.
+          neverBecameReady = true;
+        }
+        if (neverBecameReady) {
+          clientReadyBeforeAdd = false;
+        } else {
+          const status = client?.status;
+          // `ready`/`connect`: connection is (or was just) usable.
+          // `end`/`close`/`reconnecting`: it was ready before; a connection-loss
+          // error during add is ambiguous (command may have been accepted).
+          // `wait`/`connecting`: never reached ready.
+          clientReadyBeforeAdd = status !== 'wait' && status !== 'connecting';
+        }
+      } else {
+        // No observable client state: stay conservative.
+        clientReadyBeforeAdd = true;
+      }
+    } catch {
+      // Cannot observe state: stay conservative.
+      clientReadyBeforeAdd = true;
+    }
+
     try {
       await withTimeout(
         this.generationQueue.add(
@@ -219,7 +277,7 @@ export class GenerationService implements GenerationServiceInterface {
         QUEUE_ADD_TIMEOUT_MS,
       );
     } catch (error) {
-      if (!isDefinitiveQueueRejection(error)) {
+      if (!isDefinitiveQueueRejection(error, { clientReadyBeforeAdd })) {
         // Incertain : Redis a peut-être accepté le job. Ne jamais marquer
         // FAILED une génération potentiellement exécutable.
         return {
