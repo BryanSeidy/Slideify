@@ -13,13 +13,24 @@
  *  3. invalid debit   → M007 aborts before any mutation, leaving data and
  *                       schema untouched;
  *  4. reference clash → M007 aborts before any mutation, leaving data and
- *                       schema untouched.
+ *                       schema untouched;
+ *  5. mid-transaction → an injected SQL failure after the first mutating
+ *                       statements proves BEGIN/COMMIT rolls back reconciliation,
+ *                       event deletion, reference backfill and every schema change.
  *
  * Requires DATABASE_URL to point at a reachable PostgreSQL server whose user
  * may CREATE SCHEMA (true for the CI `postgres:16` service, where the service
  * user is a superuser). No credential is ever printed.
  */
-import { cpSync, copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import {
+  cpSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -119,6 +130,33 @@ function addM007(fixture: MigrationFixture): void {
     path.join(fixture.migrationsDir, MIGRATION_M007),
     { recursive: true },
   );
+}
+
+function injectMidTransactionFailure(fixture: MigrationFixture): void {
+  const migrationPath = path.join(
+    fixture.migrationsDir,
+    MIGRATION_M007,
+    'migration.sql',
+  );
+  const original = readFileSync(migrationPath, 'utf8');
+  const anchor = `WHERE "reference" IS NULL OR "reference" = '';`;
+  expect(original).toContain('BEGIN;');
+  expect(original.indexOf('BEGIN;')).toBeLessThan(original.indexOf(anchor));
+  expect(original).toContain(anchor);
+
+  const injected = original.replace(
+    anchor,
+    `${anchor}\n\n-- Test-only injected failure: proves the explicit transaction rolls back all\n-- mutations that already happened inside BEGIN/COMMIT.\nDO $$ BEGIN RAISE EXCEPTION 'M007_INJECTED_MID_TX_FAILURE'; END $$;`,
+  );
+  expect(injected).not.toBe(original);
+  // Guard: the injected failure must remain inside the transaction section.
+  expect(injected.indexOf(anchor)).toBeLessThan(
+    injected.indexOf('M007_INJECTED_MID_TX_FAILURE'),
+  );
+  expect(injected.indexOf('M007_INJECTED_MID_TX_FAILURE')).toBeLessThan(
+    injected.indexOf('COMMIT;'),
+  );
+  writeFileSync(migrationPath, injected, 'utf8');
 }
 
 function table(schema: string, name: string): string {
@@ -607,6 +645,128 @@ describe('M007.1 — real prisma migrate deploy (PostgreSQL)', () => {
          WHERE "id" = 'ct_invalid_amount'`,
       );
       expect(invalidAmount[0].amount).toBe(-2);
+    } finally {
+      await ctx.client.$disconnect();
+      await dropSchema(ctx.schema);
+    }
+  });
+
+  it('rollback: injected mid-transaction failure rolls back every mutation inside BEGIN/COMMIT', async () => {
+    const ctx = await createSchema();
+    const fixture = preparePreviousMigrations();
+    tempDirs.add(fixture.root);
+    const url = withSchema(BASE_URL, ctx.schema);
+
+    try {
+      expectDeployOk(runDeploy(fixture.schemaPath, url));
+      await seedUser(ctx, 'user_midtx');
+      const t = new Date(Date.UTC(2025, 0, 1, 0, 0, 0));
+
+      // Would be reconciled by the first mutating statement (duplicate ACTIVE).
+      await seedGeneration(ctx, {
+        id: 'dup_active_a',
+        userId: 'user_midtx',
+        status: 'QUEUED',
+        createdAt: t,
+      });
+      await seedGeneration(ctx, {
+        id: 'dup_active_b',
+        userId: 'user_midtx',
+        status: 'PROCESSING_LLM',
+        createdAt: new Date(t.getTime() + 60_000),
+        startedAt: new Date(t.getTime() + 60_000),
+      });
+      // Terminal row must remain untouched either way.
+      await seedGeneration(ctx, {
+        id: 'g_completed',
+        userId: 'user_midtx',
+        status: 'COMPLETED',
+        createdAt: new Date(t.getTime() - 60_000),
+      });
+
+      // Would be deleted by the second mutating statement (duplicate activation).
+      await seedEvent(ctx, { id: 'dup_ev_a', actorId: 'user_midtx', createdAt: t });
+      await seedEvent(ctx, {
+        id: 'dup_ev_b',
+        actorId: 'user_midtx',
+        createdAt: new Date(t.getTime() + 60_000),
+      });
+
+      // Would be backfilled by the third mutating statement.
+      await seedCredit(ctx, {
+        id: 'ct_null_ref',
+        userId: 'user_midtx',
+        amount: -1,
+        type: 'GENERATION_DEBIT',
+        reference: null,
+      });
+      // Existing non-empty reference must remain unchanged.
+      await seedCredit(ctx, {
+        id: 'ct_keep',
+        userId: 'user_midtx',
+        amount: 1,
+        type: 'REFUND',
+        reference: 'refund:keep',
+      });
+
+      addM007(fixture);
+      injectMidTransactionFailure(fixture);
+
+      const result = runDeploy(fixture.schemaPath, url);
+      expect(result.status).not.toBe(0);
+      const output = `${redact(result.stdout)}\n${redact(result.stderr)}`;
+      expect(output).toContain('M007_INJECTED_MID_TX_FAILURE');
+
+      // No schema object from the migration survived.
+      expect(await hasColumn(ctx, 'Generation', 'claimToken')).toBe(false);
+      expect(await hasIndex(ctx, 'Generation_userId_active_unique')).toBe(false);
+      expect(
+        await hasIndex(ctx, 'GenerationEvent_actorId_user_activated_unique'),
+      ).toBe(false);
+      expect(await hasIndex(ctx, 'Generation_status_createdAt_idx')).toBe(false);
+      expect(
+        await hasCheckConstraint(ctx, 'CreditTransaction', 'Credit_debit_amount_check'),
+      ).toBe(false);
+      expect(
+        await hasCheckConstraint(
+          ctx,
+          'CreditTransaction',
+          'Credit_debit_reference_check',
+        ),
+      ).toBe(false);
+      expect(await referenceNullability(ctx)).toBe('YES');
+
+      // Reconciliation rolled back: both active rows remain active, no loser.
+      const generations = await ctx.client.$queryRawUnsafe<
+        Array<{ id: string; status: string; error: string | null }>
+      >(
+        `SELECT "id","status","error" FROM ${table(ctx.schema, 'Generation')}
+         WHERE "userId" = 'user_midtx' ORDER BY "id"`,
+      );
+      expect(generations).toEqual([
+        { id: 'dup_active_a', status: 'QUEUED', error: null },
+        { id: 'dup_active_b', status: 'PROCESSING_LLM', error: null },
+        { id: 'g_completed', status: 'COMPLETED', error: null },
+      ]);
+
+      // Event deletion rolled back: both activation events remain.
+      const events = await ctx.client.$queryRawUnsafe<Array<{ id: string }>>(
+        `SELECT "id" FROM ${table(ctx.schema, 'GenerationEvent')}
+         WHERE "actorId" = 'user_midtx' ORDER BY "id"`,
+      );
+      expect(events.map((e) => e.id)).toEqual(['dup_ev_a', 'dup_ev_b']);
+
+      // Reference backfill rolled back: NULL stays NULL, existing stays.
+      const credits = await ctx.client.$queryRawUnsafe<
+        Array<{ id: string; reference: string | null }>
+      >(
+        `SELECT "id","reference" FROM ${table(ctx.schema, 'CreditTransaction')}
+         WHERE "userId" = 'user_midtx' ORDER BY "id"`,
+      );
+      expect(credits).toEqual([
+        { id: 'ct_keep', reference: 'refund:keep' },
+        { id: 'ct_null_ref', reference: null },
+      ]);
     } finally {
       await ctx.client.$disconnect();
       await dropSchema(ctx.schema);
