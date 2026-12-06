@@ -7,10 +7,18 @@ import { Logger } from './utils/logger';
 import { processGeneration } from './processor';
 import { MAX_ATTEMPTS } from './claim';
 
+export interface WorkerHandle {
+  worker: Worker;
+  queue: Queue;
+  close: () => Promise<void>;
+}
+
 /** D-18 : plafond absolu de 5 min entre création et état terminal. */
 export const ABSOLUTE_CEILING_MS = 5 * 60 * 1000;
-/** Réconciliateur : tourne chaque minute. */
+/** Réconciliateur de générations bloquées : tourne chaque minute. */
 export const REAPER_INTERVAL_MS = 60 * 1000;
+/** Ré-enfilage des générations QUEUED : périodique, jamais uniquement au boot. */
+export const RECONCILE_INTERVAL_MS = 60 * 1000;
 
 const ACTIVE_STATUSES: GenerationStatus[] = [
   GenerationStatus.QUEUED,
@@ -65,8 +73,73 @@ export async function reapStaleGenerations(
 
 const logger = new Logger('worker');
 
-export async function main() {
+/** Bound one reconciliation add so a dead Redis cannot stall future passes. */
+const RECONCILE_ADD_TIMEOUT_MS = 2000;
+
+async function addWithTimeout(queue: Queue, generationId: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      queue.add(
+        'generation',
+        { generationId },
+        {
+          jobId: generationId,
+          attempts: MAX_ATTEMPTS,
+          backoff: { type: 'exponential', delay: 2000 },
+        },
+      ),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('reconcile queue.add timeout')),
+          RECONCILE_ADD_TIMEOUT_MS,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Idempotent: every add uses jobId === generationId, BullMQ refuses to create a
+ * second job with that id. Safe to run repeatedly and concurrently.
+ */
+export async function reconcileQueuedGenerations(queue: Queue): Promise<number> {
+  const queued = await prisma.generation.findMany({
+    where: { status: GenerationStatus.QUEUED },
+    select: { id: true },
+  });
+
+  let enqueued = 0;
+  for (const generation of queued) {
+    try {
+      await addWithTimeout(queue, generation.id);
+      enqueued += 1;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // A job with the same deterministic jobId already exists: idempotent.
+      // A timeout leaves the row QUEUED for the next periodic pass.
+      if (!/already exists|duplicate|timeout/i.test(message)) {
+        logger.error(`Unable to reconcile queued generation ${generation.id}`, error as Error);
+      }
+    }
+  }
+  return enqueued;
+}
+
+export interface WorkerMainOptions {
+  /** Test override: how often queued generations are re-enqueued. */
+  reconcileIntervalMs?: number;
+}
+
+export async function main(options: WorkerMainOptions = {}): Promise<WorkerHandle> {
   logger.info('Starting Slideify generation worker (M004: structured slides only, no rendering)...');
+
+  // Fail before accepting jobs if a non-mock provider is configured but not
+  // implemented. Never silently fall back to mock.
+  const llmProvider = createLLMProvider();
 
   const connection = {
     host: config.redis.host,
@@ -84,6 +157,24 @@ export async function main() {
     },
   });
 
+  let reconciling = false;
+  const reconcile = () => {
+    if (reconciling) return;
+    reconciling = true;
+    void reconcileQueuedGenerations(queue)
+      .catch((error) => {
+        logger.error(`Queued-generation reconciliation error: ${error}`);
+      })
+      .finally(() => {
+        reconciling = false;
+      });
+  };
+
+  // Boot pass + periodic pass. Periodic is mandatory: an enqueue whose outcome
+  // was uncertain at API time may never have reached Redis, and only this
+  // reconciler can recover it. jobId === generationId makes re-adds idempotent.
+  reconcile();
+
   const worker = new Worker(
     'generation',
     async (job) => {
@@ -98,9 +189,7 @@ export async function main() {
           ? job.opts.attempts
           : MAX_ATTEMPTS;
 
-      // processGeneration throws transient errors while retries remain so that
-      // BullMQ really redelivers; semantic errors end in FAILED without retry.
-      return processGeneration(prisma, createLLMProvider(), {
+      return processGeneration(prisma, llmProvider, {
         generationId: parsed.data.generationId,
         attemptsMade,
         maxAttempts,
@@ -122,26 +211,36 @@ export async function main() {
     });
   };
   const reaperInterval = setInterval(reaper, REAPER_INTERVAL_MS);
+  const reconcileInterval = setInterval(
+    reconcile,
+    options.reconcileIntervalMs ?? RECONCILE_INTERVAL_MS,
+  );
   const initialReaper = setTimeout(reaper, 5000);
 
-  const shutdown = async () => {
-    logger.info('Shutdown received, closing worker gracefully...');
+  const close = async () => {
     clearInterval(reaperInterval);
+    clearInterval(reconcileInterval);
     clearTimeout(initialReaper);
     await worker.close();
     await queue.close();
     await prisma.$disconnect();
-    process.exit(0);
   };
-  process.on('SIGTERM', () => void shutdown());
-  process.on('SIGINT', () => void shutdown());
 
   logger.info('Worker connected to BullMQ queue (single consumer: apps/worker)');
+  return { worker, queue, close };
 }
 
 if (require.main === module) {
-  main().catch((error) => {
-    logger.error('Worker failed to start', error);
-    process.exit(1);
-  });
+  main()
+    .then((handle) => {
+      const shutdown = () => {
+        void handle.close().then(() => process.exit(0));
+      };
+      process.on('SIGTERM', shutdown);
+      process.on('SIGINT', shutdown);
+    })
+    .catch((error) => {
+      logger.error('Worker failed to start', error);
+      process.exit(1);
+    });
 }

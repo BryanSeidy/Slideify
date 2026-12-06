@@ -23,7 +23,16 @@ import { MockProvider } from '@slideify/llm';
 import { AppModule } from '../apps/api/src/app.module';
 import { HttpExceptionFilter } from '../apps/api/src/common/errors/http-exception.filter';
 import { processGeneration } from '../apps/worker/src/processor';
-import { reapStaleGenerations } from '../apps/worker/src/index';
+import {
+  reapStaleGenerations,
+  reconcileQueuedGenerations,
+  main as startProductionWorker,
+} from '../apps/worker/src/index';
+import {
+  acquireForProcessing,
+  resetForRetry,
+  STALE_PROCESSING_MS,
+} from '../apps/worker/src/claim';
 
 const PREFIX = config.apiPrefix || '/api';
 const SOURCE_TEXT = Array.from(
@@ -146,6 +155,22 @@ function startTestWorker(seenPayloads: unknown[] = []): Worker {
   );
 }
 
+/** Build a real Nest app whose queue provider is replaced by a test proxy. */
+async function createAppWithQueue(queueValue: unknown): Promise<INestApplication> {
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+    .overrideProvider(getQueueToken('generation'))
+    .useValue(queueValue)
+    .compile();
+  const { json, urlencoded } = require('express');
+  const nestApp = moduleRef.createNestApplication();
+  nestApp.setGlobalPrefix(PREFIX);
+  nestApp.use(json({ limit: '100kb' }));
+  nestApp.use(urlencoded({ extended: true, limit: '100kb' }));
+  nestApp.useGlobalFilters(new HttpExceptionFilter());
+  await nestApp.listen(0);
+  return nestApp;
+}
+
 describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', () => {
   let app: INestApplication;
   let baseUrl: string;
@@ -156,8 +181,51 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
       imports: [AppModule],
     }).compile();
 
+    const { json, urlencoded } = require('express');
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix(PREFIX);
+    app.use(json({ limit: '100kb' }));
+    app.use(urlencoded({ extended: true, limit: '100kb' }));
+    app.use((err: any, req: any, res: any, next: any) => {
+      if (res.headersSent) return next(err);
+      if (err?.status === 413 || err?.statusCode === 413 || err?.type === 'entity.too.large') {
+        res.status(413).json({
+          statusCode: 413,
+          code: 'PAYLOAD_TOO_LARGE',
+          message: 'Corps de requête trop volumineux.',
+          timestamp: new Date().toISOString(),
+          path: req.url,
+        });
+        return;
+      }
+      if (err instanceof SyntaxError) {
+        res.status(400).json({
+          statusCode: 400,
+          code: 'INVALID_JSON',
+          message: 'JSON invalide.',
+          timestamp: new Date().toISOString(),
+          path: req.url,
+        });
+        return;
+      }
+      next(err);
+    });
+    app.use((req: any, res: any, next: any) => {
+      const originalJson = res.json.bind(res);
+      res.json = (body: any) => {
+        if (res.statusCode === 404 && (!body || typeof body?.code !== 'string')) {
+          return originalJson({
+            statusCode: 404,
+            code: 'NOT_FOUND',
+            message: 'Ressource introuvable.',
+            timestamp: new Date().toISOString(),
+            path: req.url,
+          });
+        }
+        return originalJson(body);
+      };
+      next();
+    });
     app.useGlobalFilters(new HttpExceptionFilter());
     await app.listen(0);
     baseUrl = await app.getUrl();
@@ -477,8 +545,11 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
       .overrideProvider(getQueueToken('generation'))
       .useValue(deadQueue)
       .compile();
+    const { json, urlencoded } = require('express');
     const brokenApp = brokenModule.createNestApplication();
     brokenApp.setGlobalPrefix(PREFIX);
+    brokenApp.use(json({ limit: '100kb' }));
+    brokenApp.use(urlencoded({ extended: true, limit: '100kb' }));
     brokenApp.useGlobalFilters(new HttpExceptionFilter());
     await brokenApp.listen(0);
 
@@ -550,5 +621,322 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
       );
     await insertActive('active_1');
     await expectRawSqlFailure(insertActive('active_2'), '23505');
+  });
+
+  it('activation : 3 générations complétées -> toujours 1 seul user_activated', async () => {
+    const user = await registerUser(app, baseUrl);
+    for (let i = 0; i < 3; i += 1) {
+      const created = await call(baseUrl, 'POST', '/generations', {
+        token: user.token,
+        body: { sourceText: SOURCE_TEXT },
+      });
+      expect(created.status).toBe(201);
+      const worker = startTestWorker();
+      try {
+        expect((await waitForTerminal(created.body.generationId)).status).toBe(
+          GenerationStatus.COMPLETED,
+        );
+      } finally {
+        await worker.close();
+      }
+    }
+    const activations = await prisma.generationEvent.count({
+      where: { actorId: user.userId, name: 'user_activated' },
+    });
+    expect(activations).toBe(1);
+  });
+
+  it('worker de production : démarre, consomme la queue réelle, concurrence 1', async () => {
+    const user = await registerUser(app, baseUrl);
+    const created = await call(baseUrl, 'POST', '/generations', {
+      token: user.token,
+      body: { sourceText: SOURCE_TEXT },
+    });
+    expect(created.status).toBe(201);
+    const handle = await startProductionWorker();
+    try {
+      expect(handle.worker.opts.concurrency).toBe(1);
+      const terminal = await waitForTerminal(created.body.generationId);
+      expect(terminal.status).toBe(GenerationStatus.COMPLETED);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('HTTP : sourceText non string ne produit pas de 500', async () => {
+    const user = await registerUser(app, baseUrl);
+    const result = await call(baseUrl, 'POST', '/generations', {
+      token: user.token,
+      body: { sourceText: 42 },
+    });
+    expect(result.status).toBe(400);
+    expect(result.body.code).toBe('INPUT_TOO_SHORT');
+  });
+
+  it('HTTP : corps trop volumineux -> 413 avec enveloppe commune', async () => {
+    const user = await registerUser(app, baseUrl);
+    const huge = 'a'.repeat(200_000);
+    const response = await fetch(`${baseUrl}${PREFIX}/generations`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${user.token}`,
+      },
+      body: JSON.stringify({ sourceText: huge }),
+    });
+    expect(response.status).toBe(413);
+    const body = await response.json();
+    expect(body).toMatchObject({ statusCode: 413, code: 'PAYLOAD_TOO_LARGE' });
+  });
+
+  it('HTTP : route inconnue -> 404 enveloppe commune', async () => {
+    const result = await call(baseUrl, 'GET', '/does-not-exist');
+    expect(result.status).toBe(404);
+    expect(result.body).toMatchObject({ statusCode: 404, code: 'NOT_FOUND' });
+  });
+
+  it('queue : scénario B - job accepté par Redis malgré timeout -> pas de 503', async () => {
+    const user = await registerUser(app, baseUrl);
+    const realQueue = new Queue('generation', { connection: REDIS });
+    const delayedQueue = new Proxy(realQueue, {
+      get(target, prop) {
+        if (prop === 'add') {
+          return async (...args: any[]) => {
+            const jobPromise = (target as any).add(...args);
+            await new Promise((resolve) => setTimeout(resolve, 2500));
+            return jobPromise;
+          };
+        }
+        return (target as any)[prop];
+      },
+    });
+
+    const brokenModule = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(getQueueToken('generation'))
+      .useValue(delayedQueue)
+      .compile();
+    const { json, urlencoded } = require('express');
+    const brokenApp = brokenModule.createNestApplication();
+    brokenApp.setGlobalPrefix(PREFIX);
+    brokenApp.use(json({ limit: '100kb' }));
+    brokenApp.use(urlencoded({ extended: true, limit: '100kb' }));
+    brokenApp.useGlobalFilters(new HttpExceptionFilter());
+    await brokenApp.listen(0);
+
+    const handle = await startProductionWorker();
+    try {
+      const result = await call(await brokenApp.getUrl(), 'POST', '/generations', {
+        token: user.token,
+        body: { sourceText: SOURCE_TEXT },
+      });
+      expect(result.status).not.toBe(503);
+      expect(result.status).toBe(201);
+      const id = result.body.generationId as string;
+      const terminal = await waitForTerminal(id);
+      expect(terminal.status).toBe(GenerationStatus.COMPLETED);
+    } finally {
+      await handle.close();
+      await brokenApp.close();
+      await realQueue.close();
+    }
+  });
+
+  it('queue : perte de connexion après connexion établie pendant add() -> pas de 503, reste QUEUED', async () => {
+    const user = await registerUser(app, baseUrl);
+    const realQueue = new Queue('generation', { connection: REDIS });
+    await realQueue.waitUntilReady();
+    const client = await realQueue.client;
+    expect((client as { status?: string }).status).toBe('ready');
+
+    // The client is genuinely ready (real Redis connection established). The
+    // add() then fails with a connection-loss error. Acceptance is ambiguous:
+    // the error alone does not prove Redis never accepted the command.
+    const ambiguousLossQueue = new Proxy(realQueue, {
+      get(target, prop) {
+        if (prop === 'add') {
+          return async () => {
+            const err = new Error('Connection is closed.');
+            throw err;
+          };
+        }
+        return (target as any)[prop];
+      },
+    });
+
+    const lossApp = await createAppWithQueue(ambiguousLossQueue);
+    try {
+      const result = await call(await lossApp.getUrl(), 'POST', '/generations', {
+        token: user.token,
+        body: { sourceText: SOURCE_TEXT },
+      });
+
+      // Must not be a false 503: the command may have been accepted.
+      expect(result.status).toBe(201);
+      expect(result.body.status).toBe(GenerationStatus.QUEUED);
+      const id = result.body.generationId as string;
+
+      const row = await prisma.generation.findUnique({ where: { id } });
+      expect(row?.status).toBe(GenerationStatus.QUEUED);
+      expect(row?.error).toBeNull();
+
+      // Give any erroneous async transition a chance to surface; it must not.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const after = await prisma.generation.findUnique({ where: { id } });
+      expect(after?.status).toBe(GenerationStatus.QUEUED);
+      expect(after?.error).toBeNull();
+      expect(
+        await prisma.creditTransaction.count({
+          where: { userId: user.userId, type: CreditTransactionType.GENERATION_DEBIT },
+        }),
+      ).toBe(0);
+    } finally {
+      await lossApp.close();
+      await realQueue.close().catch(() => undefined);
+    }
+  });
+
+  it('queue : scénario C - add retardé avant visibilité -> 201, reste QUEUED puis COMPLETED', async () => {
+    const user = await registerUser(app, baseUrl);
+    const realQueue = new Queue('generation', { connection: REDIS });
+    // The command does not reach Redis until AFTER the API timeout. The API
+    // must keep the generation recoverable (QUEUED) instead of failing it.
+    const lateVisibilityQueue = new Proxy(realQueue, {
+      get(target, prop) {
+        if (prop === 'add') {
+          return async (...args: any[]) => {
+            // 5s: well after the 2s API timeout, leaving a wide, load-safe
+            // window in which the row must still be QUEUED and jobless.
+            await new Promise((resolve) => setTimeout(resolve, 5000));
+            return (target as any).add(...args);
+          };
+        }
+        return (target as any)[prop];
+      },
+    });
+    const lateApp = await createAppWithQueue(lateVisibilityQueue);
+    const handle = await startProductionWorker({ reconcileIntervalMs: 60_000 });
+    try {
+      const result = await call(await lateApp.getUrl(), 'POST', '/generations', {
+        token: user.token,
+        body: { sourceText: SOURCE_TEXT },
+      });
+      expect(result.status).toBe(201);
+      const id = result.body.generationId as string;
+
+      // API timeout already happened (2s) but Redis visibility is at 2.5s.
+      const immediate = await prisma.generation.findUnique({ where: { id } });
+      expect(immediate?.status).toBe(GenerationStatus.QUEUED);
+      expect(immediate?.error).toBeNull();
+      // BullMQ getJob() resolves to undefined when the job is not yet visible.
+      expect(await realQueue.getJob(id)).toBeUndefined();
+
+      const terminal = await waitForTerminal(id, 30_000);
+      expect(terminal.status).toBe(GenerationStatus.COMPLETED);
+      expect(terminal.error).toBeNull();
+      const final = await prisma.generation.findUnique({ where: { id } });
+      expect(final?.status).toBe(GenerationStatus.COMPLETED);
+      expect(final?.error).toBeNull();
+      expect(
+        await prisma.creditTransaction.count({
+          where: { userId: user.userId, type: CreditTransactionType.GENERATION_DEBIT },
+        }),
+      ).toBe(1);
+    } finally {
+      await handle.close();
+      await lateApp.close();
+      await realQueue.close();
+    }
+  });
+
+  it('queue : réconciliation PÉRIODIQUE ré-enfile une ligne QUEUED jamais visible, idempotente', async () => {
+    const user = await registerUser(app, baseUrl);
+    const handle = await startProductionWorker({ reconcileIntervalMs: 300 });
+    try {
+      // Let the boot pass finish first. Everything from here is recovered by
+      // the periodic pass only (never by startup reconciliation).
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+
+      // The boot pass finished before this row existed, so only the periodic
+      // pass can enqueue it.
+      const generation = await prisma.generation.create({
+        data: {
+          userId: user.userId,
+          sourceText: SOURCE_TEXT,
+          status: GenerationStatus.QUEUED,
+        },
+      });
+
+      const terminal = await waitForTerminal(generation.id, 20_000);
+      expect(terminal.status).toBe(GenerationStatus.COMPLETED);
+
+      // Deterministic jobId: one job, and repeated reconciliation is a no-op.
+      const job = await handle.queue.getJob(generation.id);
+      expect(job).toBeDefined();
+      await reconcileQueuedGenerations(handle.queue);
+      await reconcileQueuedGenerations(handle.queue);
+
+      expect(
+        await prisma.creditTransaction.count({
+          where: {
+            userId: user.userId,
+            type: CreditTransactionType.GENERATION_DEBIT,
+            reference: `generation:${generation.id}`,
+          },
+        }),
+      ).toBe(1);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('fencing BDD : deux reclaimers concurrents -> un propriétaire, tokens étrangers inopérants', async () => {
+    const user = await registerUser(app, baseUrl);
+    const generation = await prisma.generation.create({
+      data: {
+        userId: user.userId,
+        sourceText: SOURCE_TEXT,
+        status: GenerationStatus.PROCESSING_LLM,
+        startedAt: new Date(Date.now() - STALE_PROCESSING_MS - 60_000),
+      },
+    });
+
+    const [a, b] = await Promise.all([
+      acquireForProcessing(prisma as never, generation.id),
+      acquireForProcessing(prisma as never, generation.id),
+    ]);
+    const winners = [a, b].filter(
+      (result): result is { outcome: 'claimed'; claimToken: string } =>
+        result.outcome === 'claimed',
+    );
+    expect(winners).toHaveLength(1);
+    expect([a, b].filter((result) => result.outcome === 'skip-busy')).toHaveLength(1);
+
+    const owner = winners[0].claimToken;
+    const row = await prisma.generation.findUnique({ where: { id: generation.id } });
+    expect(row?.status).toBe(GenerationStatus.PROCESSING_LLM);
+    expect(row?.claimToken).toBe(owner);
+
+    // A non-owner token can neither reset the claim nor fail the generation.
+    await expect(resetForRetry(prisma as never, generation.id, 'foreign-token')).resolves.toBe(
+      false,
+    );
+    const hijack = await prisma.generation.updateMany({
+      where: {
+        id: generation.id,
+        status: GenerationStatus.PROCESSING_LLM,
+        claimToken: 'foreign-token',
+      },
+      data: { status: GenerationStatus.FAILED, error: 'HIJACKED' },
+    });
+    expect(hijack.count).toBe(0);
+    const untouched = await prisma.generation.findUnique({ where: { id: generation.id } });
+    expect(untouched?.status).toBe(GenerationStatus.PROCESSING_LLM);
+    expect(untouched?.claimToken).toBe(owner);
+
+    // The exact owner token can release the claim back to QUEUED.
+    await expect(resetForRetry(prisma as never, generation.id, owner)).resolves.toBe(true);
+    const released = await prisma.generation.findUnique({ where: { id: generation.id } });
+    expect(released?.status).toBe(GenerationStatus.QUEUED);
+    expect(released?.claimToken).toBeNull();
   });
 });

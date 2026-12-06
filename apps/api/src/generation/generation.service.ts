@@ -53,9 +53,17 @@ function isPrismaKnownError(error: unknown, code: string): boolean {
   );
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+/** Our own timeout: proves nothing about whether Redis accepted the job. */
+export class QueueAddTimeoutError extends Error {
+  constructor() {
+    super('queue.add timeout');
+    this.name = 'QueueAddTimeoutError';
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), ms);
+    const timer = setTimeout(() => reject(new QueueAddTimeoutError()), ms);
     timer.unref?.();
     promise.then(
       (value) => {
@@ -68,6 +76,62 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
       },
     );
   });
+}
+
+export interface QueueRejectionEvidence {
+  /**
+   * Whether the Redis client was ready (connection established) before queue.add()
+   * was attempted. When false, a connection-establishment error proves the command
+   * was never dispatched. When true, a connection-loss error is ambiguous: the
+   * command may have been accepted before the close was observed.
+   */
+  clientReadyBeforeAdd: boolean;
+}
+
+function isConnectionEstablishmentError(error: unknown): boolean {
+  if (!error) return false;
+  const err = error as { code?: unknown; name?: unknown; message?: unknown };
+  const code = typeof err.code === 'string' ? err.code : '';
+  const name = typeof err.name === 'string' ? err.name : '';
+  const message = typeof err.message === 'string' ? err.message : String(error);
+
+  if (name === 'MaxRetriesPerRequestError') return false;
+  if (
+    code === 'ECONNREFUSED' ||
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENETUNREACH'
+  ) {
+    return true;
+  }
+  return /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|Connection is closed\.?/i.test(
+    message,
+  );
+}
+
+/**
+ * True only when the error proves the job was NOT accepted by Redis.
+ *
+ * - Our own timeout is always uncertain (the command may still be in flight).
+ * - A connection-establishment error is definitive only when the client was NOT
+ *   ready before add() (the command was still in the offline queue and never
+ *   dispatched). The same error after a ready connection is ambiguous: Redis may
+ *   have accepted the command before the close/error was observed.
+ * - Any other error (including max-retries-after-send, socket reset) is
+ *   uncertain so we never fail a generation that might still be enqueued.
+ */
+export function isDefinitiveQueueRejection(
+  error: unknown,
+  evidence?: QueueRejectionEvidence,
+): boolean {
+  if (error instanceof QueueAddTimeoutError) return false;
+  if (!error) return false;
+  if (!isConnectionEstablishmentError(error)) return false;
+  // Without dispatch/readiness evidence, stay conservative: a raw connection
+  // error alone does not prove the command was never accepted by Redis.
+  if (!evidence) return false;
+  return evidence.clientReadyBeforeAdd === false;
 }
 
 @Injectable()
@@ -87,7 +151,9 @@ export class GenerationService implements GenerationServiceInterface {
     userId: string,
     sourceText: string,
   ): Promise<{ generationId: string; status: GenerationStatus }> {
-    const wordCount = countWords(sourceText ?? '');
+    const normalizedSourceText =
+      typeof sourceText === 'string' ? sourceText : '';
+    const wordCount = countWords(normalizedSourceText);
     if (wordCount < WORD_MIN) {
       throw new InputTooShortError(
         `Texte trop court — minimum ${WORD_MIN} mots. Vous manquez de ${
@@ -133,7 +199,7 @@ export class GenerationService implements GenerationServiceInterface {
         return await tx.generation.create({
           data: {
             userId,
-            sourceText,
+            sourceText: normalizedSourceText,
             status: GenerationStatus.QUEUED,
           },
         });
@@ -155,6 +221,48 @@ export class GenerationService implements GenerationServiceInterface {
 
     // Enfilage APRÈS commit : aucun job ne peut référencer une ligne
     // inexistante (rollback) ni bloquer la transaction PostgreSQL sur Redis.
+    //
+    // Un timeout de queue.add() n'est PAS une preuve de rejet : Redis peut
+    // avoir accepté le job pendant que la promesse n'était pas encore résolue.
+    // Seul un rejet *définitif* autorise un 503 + FAILED: une erreur de
+    // connexion/établissement observée alors que le client Redis n'était jamais
+    // prêt (la commande n'a jamais été dispatchée). Toute issue incertaine
+    // (timeout, perte après connexion établie, max-retries, socket reset) laisse
+    // la ligne QUEUED : elle reste récupérable par le réconciliateur périodique
+    // du worker (jobId déterministe === generationId, donc ré-ajout idempotent).
+    let clientReadyBeforeAdd = false;
+    try {
+      const clientPromise = (
+        this.generationQueue as unknown as { client?: Promise<{ status?: string }> }
+      ).client;
+      if (clientPromise && typeof (clientPromise as Promise<unknown>).then === 'function') {
+        let client: { status?: string } | undefined;
+        let neverBecameReady = false;
+        try {
+          client = (await clientPromise) as { status?: string };
+        } catch {
+          // Promise rejected: the client never reached a ready state.
+          neverBecameReady = true;
+        }
+        if (neverBecameReady) {
+          clientReadyBeforeAdd = false;
+        } else {
+          const status = client?.status;
+          // `ready`/`connect`: connection is (or was just) usable.
+          // `end`/`close`/`reconnecting`: it was ready before; a connection-loss
+          // error during add is ambiguous (command may have been accepted).
+          // `wait`/`connecting`: never reached ready.
+          clientReadyBeforeAdd = status !== 'wait' && status !== 'connecting';
+        }
+      } else {
+        // No observable client state: stay conservative.
+        clientReadyBeforeAdd = true;
+      }
+    } catch {
+      // Cannot observe state: stay conservative.
+      clientReadyBeforeAdd = true;
+    }
+
     try {
       await withTimeout(
         this.generationQueue.add(
@@ -167,10 +275,43 @@ export class GenerationService implements GenerationServiceInterface {
           },
         ),
         QUEUE_ADD_TIMEOUT_MS,
-        'queue.add timeout',
       );
-    } catch {
-      await this.markQueueUnavailable(generation.id);
+    } catch (error) {
+      if (!isDefinitiveQueueRejection(error, { clientReadyBeforeAdd })) {
+        // Incertain : Redis a peut-être accepté le job. Ne jamais marquer
+        // FAILED une génération potentiellement exécutable.
+        return {
+          generationId: generation.id,
+          status: GenerationStatus.QUEUED,
+        };
+      }
+
+      // Rejet définitif : on peut sûrement échouer la ligne et renvoyer 503.
+      const changed = await this.markQueueUnavailable(generation.id);
+      if (changed === 0) {
+        const current = await this.prisma.generation.findUnique({
+          where: { id: generation.id },
+          select: { status: true },
+        });
+        if (
+          current &&
+          (current.status === GenerationStatus.PROCESSING_LLM ||
+            current.status === GenerationStatus.PROCESSING_RENDER ||
+            current.status === GenerationStatus.COMPLETED ||
+            current.status === GenerationStatus.FAILED)
+        ) {
+          return {
+            generationId: generation.id,
+            status: current.status as GenerationStatus,
+          };
+        }
+        // Impossible de prouver que la ligne est terminale : rester
+        // récupérable plutôt que renvoyer 503 pour une génération exécutable.
+        return {
+          generationId: generation.id,
+          status: GenerationStatus.QUEUED,
+        };
+      }
       throw new QueueUnavailableError();
     }
 
@@ -180,15 +321,22 @@ export class GenerationService implements GenerationServiceInterface {
     };
   }
 
-  private async markQueueUnavailable(generationId: string): Promise<void> {
+  /**
+   * Tente de marquer la génération comme échec d'enfilage. Renvoie le nombre
+   * de lignes réellement passées de QUEUED à FAILED. Un compte à 0 signifie
+   * qu'un worker a pu réclamer/traiter la génération pendant l'incertitude.
+   */
+  private async markQueueUnavailable(generationId: string): Promise<number> {
     try {
-      await this.prisma.generation.updateMany({
+      const result = await this.prisma.generation.updateMany({
         where: { id: generationId, status: GenerationStatus.QUEUED },
         data: { status: GenerationStatus.FAILED, error: 'QUEUE_UNAVAILABLE' },
       });
+      return result.count;
     } catch (error) {
       // Le réconciliateur (5 min) reprendra la ligne si cette écriture échoue.
       console.error(`Unable to mark generation ${generationId} as QUEUE_UNAVAILABLE`, error);
+      return 0;
     }
   }
 
