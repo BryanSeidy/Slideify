@@ -28,6 +28,7 @@ import {
   reconcileQueuedGenerations,
   main as startProductionWorker,
 } from '../apps/worker/src/index';
+import { getRedisConfig } from '../apps/api/src/bullmq/bullmq.module';
 import {
   acquireForProcessing,
   resetForRetry,
@@ -580,6 +581,48 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
     } finally {
       await brokenApp.close();
       await deadQueue.close().catch(() => undefined);
+    }
+  });
+
+  it('queue : Redis indisponible au démarrage (options prod) -> timeout borné, pas de 503, reste QUEUED', async () => {
+    const user = await registerUser(app, baseUrl);
+    const prodLikeDeadQueue = new Queue('generation', {
+      connection: { ...getRedisConfig(), host: '127.0.0.1', port: 1 },
+    });
+
+    const brokenApp = await createAppWithQueue(prodLikeDeadQueue);
+
+    try {
+      const started = Date.now();
+      const result = await call(await brokenApp.getUrl(), 'POST', '/generations', {
+        token: user.token,
+        body: { sourceText: SOURCE_TEXT },
+      });
+      const elapsedMs = Date.now() - started;
+
+      // Must not hang: bounded by the 2s enqueue deadline (+ margin).
+      expect(elapsedMs).toBeLessThan(5000);
+      // Uncertain (client never became ready, but we can't prove dispatch):
+      // keep QUEUED for periodic reconciliation, never a false definitive failure.
+      expect(result.status).toBe(201);
+      expect(result.body.status).toBe(GenerationStatus.QUEUED);
+
+      const rows = await prisma.generation.findMany({
+        where: { userId: user.userId },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe(GenerationStatus.QUEUED);
+      expect(rows[0].error).toBeNull();
+
+      // Must not be flipped to FAILED asynchronously.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const after = await prisma.generation.findUnique({ where: { id: rows[0].id } });
+      expect(after?.status).toBe(GenerationStatus.QUEUED);
+      expect(after?.error).toBeNull();
+    } finally {
+      await brokenApp.close();
+      await prodLikeDeadQueue.disconnect().catch(() => undefined);
     }
   });
 

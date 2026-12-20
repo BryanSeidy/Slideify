@@ -230,54 +230,31 @@ export class GenerationService implements GenerationServiceInterface {
     // (timeout, perte après connexion établie, max-retries, socket reset) laisse
     // la ligne QUEUED : elle reste récupérable par le réconciliateur périodique
     // du worker (jobId déterministe === generationId, donc ré-ajout idempotent).
-    let clientReadyBeforeAdd = false;
-    try {
-      const clientPromise = (
-        this.generationQueue as unknown as { client?: Promise<{ status?: string }> }
-      ).client;
-      if (clientPromise && typeof (clientPromise as Promise<unknown>).then === 'function') {
-        let client: { status?: string } | undefined;
-        let neverBecameReady = false;
-        try {
-          client = (await clientPromise) as { status?: string };
-        } catch {
-          // Promise rejected: the client never reached a ready state.
-          neverBecameReady = true;
-        }
-        if (neverBecameReady) {
-          clientReadyBeforeAdd = false;
-        } else {
-          const status = client?.status;
-          // `ready`/`connect`: connection is (or was just) usable.
-          // `end`/`close`/`reconnecting`: it was ready before; a connection-loss
-          // error during add is ambiguous (command may have been accepted).
-          // `wait`/`connecting`: never reached ready.
-          clientReadyBeforeAdd = status !== 'wait' && status !== 'connecting';
-        }
-      } else {
-        // No observable client state: stay conservative.
-        clientReadyBeforeAdd = true;
-      }
-    } catch {
-      // Cannot observe state: stay conservative.
-      clientReadyBeforeAdd = true;
-    }
-
-    try {
-      await withTimeout(
-        this.generationQueue.add(
-          'generation',
-          { generationId: generation.id },
-          {
-            jobId: generation.id,
-            attempts: 3,
-            backoff: { type: 'exponential', delay: 2000 },
-          },
-        ),
-        QUEUE_ADD_TIMEOUT_MS,
+    let clientReadyBeforeAdd: boolean | undefined;
+    const enqueuePromise = (async () => {
+      clientReadyBeforeAdd = await this.observeClientReadyBeforeAdd();
+      await this.generationQueue.add(
+        'generation',
+        { generationId: generation.id },
+        {
+          jobId: generation.id,
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 2000 },
+        },
       );
+    })();
+    try {
+      await withTimeout(enqueuePromise, QUEUE_ADD_TIMEOUT_MS);
     } catch (error) {
-      if (!isDefinitiveQueueRejection(error, { clientReadyBeforeAdd })) {
+      // The timeout may win while the inner async is still awaiting a hung
+      // client. Attach a handler so its eventual settlement is not unhandled.
+      void enqueuePromise.catch(() => undefined);
+      if (
+        !isDefinitiveQueueRejection(
+          error,
+          clientReadyBeforeAdd === undefined ? undefined : { clientReadyBeforeAdd },
+        )
+      ) {
         // Incertain : Redis a peut-être accepté le job. Ne jamais marquer
         // FAILED une génération potentiellement exécutable.
         return {
@@ -326,6 +303,38 @@ export class GenerationService implements GenerationServiceInterface {
    * de lignes réellement passées de QUEUED à FAILED. Un compte à 0 signifie
    * qu'un worker a pu réclamer/traiter la génération pendant l'incertitude.
    */
+  /**
+   * Observe Redis client readiness before add(). This is bounded by the caller's
+   * enqueue timeout: if the client never becomes ready, the timeout makes the
+   * outcome uncertain (never a definitive failure).
+   */
+  private async observeClientReadyBeforeAdd(): Promise<boolean> {
+    const clientPromise = (
+      this.generationQueue as unknown as { client?: Promise<{ status?: string }> }
+    ).client;
+    if (!clientPromise || typeof (clientPromise as Promise<unknown>).then !== 'function') {
+      // No observable client state: stay conservative.
+      return true;
+    }
+
+    let client: { status?: string } | undefined;
+    let neverBecameReady = false;
+    try {
+      client = (await clientPromise) as { status?: string };
+    } catch {
+      // Promise rejected: the client never reached a ready state.
+      neverBecameReady = true;
+    }
+    if (neverBecameReady) return false;
+
+    const status = client?.status;
+    // `ready`/`connect`: connection is (or was just) usable.
+    // `end`/`close`/`reconnecting`: it was ready before; a connection-loss
+    // error during add is ambiguous (command may have been accepted).
+    // `wait`/`connecting`: never reached ready.
+    return status !== 'wait' && status !== 'connecting';
+  }
+
   private async markQueueUnavailable(generationId: string): Promise<number> {
     try {
       const result = await this.prisma.generation.updateMany({
