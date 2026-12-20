@@ -63,6 +63,14 @@ async function bootstrap() {
 
   await app.listen(3001);
   logger.log(`API running on port 3001 (env: ${config.nodeEnv})`);
+
+  const shutdown = async (signal: string) => {
+    logger.log(`Received ${signal}, shutting down...`);
+    await app.close();
+    process.exit(0);
+  };
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  process.once('SIGINT', () => void shutdown('SIGINT'));
 }
 
 bootstrap();
