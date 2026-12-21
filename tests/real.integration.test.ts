@@ -621,9 +621,16 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
       expect(after?.status).toBe(GenerationStatus.QUEUED);
       expect(after?.error).toBeNull();
     } finally {
-      // Disconnect the dead queue first so Nest app.close() cannot hang on it.
-      await prodLikeDeadQueue.disconnect().catch(() => undefined);
-      await brokenApp.close().catch(() => undefined);
+      // Prod-default retry keeps reconnecting; force-disconnect so Jest can exit.
+      try {
+        const c = await Promise.race([
+          (prodLikeDeadQueue as any).client?.catch?.(() => null),
+          new Promise((resolve) => setTimeout(() => resolve(null), 1000)),
+        ]);
+        if (c && typeof (c as any).disconnect === 'function') (c as any).disconnect();
+      } catch {}
+      try { await Promise.race([prodLikeDeadQueue.close(), new Promise((r) => setTimeout(r, 2000))]); } catch {}
+      try { await Promise.race([brokenApp.close(), new Promise((r) => setTimeout(r, 5000))]); } catch {}
     }
   });
 
