@@ -233,14 +233,17 @@ export class GenerationService implements GenerationServiceInterface {
     let clientReadyBeforeAdd: boolean | undefined;
     const enqueuePromise = (async () => {
       clientReadyBeforeAdd = await this.observeClientReadyBeforeAdd();
-      await this.generationQueue.add(
-        'generation',
-        { generationId: generation.id },
-        {
-          jobId: generation.id,
-          attempts: 3,
-          backoff: { type: 'exponential', delay: 2000 },
-        },
+      await withTimeout(
+        this.generationQueue.add(
+          'generation',
+          { generationId: generation.id },
+          {
+            jobId: generation.id,
+            attempts: 3,
+            backoff: { type: 'exponential', delay: 2000 },
+          },
+        ),
+        QUEUE_ADD_TIMEOUT_MS,
       );
     })();
     try {
@@ -320,8 +323,16 @@ export class GenerationService implements GenerationServiceInterface {
     let client: { status?: string } | undefined;
     let neverBecameReady = false;
     try {
-      client = (await clientPromise) as { status?: string };
-    } catch {
+      // Bound the wait: a hung never-ready client must not block the request.
+      client = (await withTimeout(
+        Promise.resolve(clientPromise),
+        QUEUE_ADD_TIMEOUT_MS,
+      )) as { status?: string };
+    } catch (error) {
+      if (error instanceof QueueAddTimeoutError) {
+        // Never became ready within budget.
+        return false;
+      }
       // Promise rejected: the client never reached a ready state.
       neverBecameReady = true;
     }
