@@ -621,8 +621,9 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
       expect(after?.status).toBe(GenerationStatus.QUEUED);
       expect(after?.error).toBeNull();
     } finally {
-      await brokenApp.close();
+      // Disconnect the dead queue first so Nest app.close() cannot hang on it.
       await prodLikeDeadQueue.disconnect().catch(() => undefined);
+      await brokenApp.close().catch(() => undefined);
     }
   });
 
