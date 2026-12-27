@@ -19,6 +19,7 @@ type GenRow = {
   sourceText: string;
   status: string;
   startedAt: Date | null;
+  claimToken: string | null;
   slideCount: number | null;
   error: string | null;
   completedAt: Date | null;
@@ -46,7 +47,12 @@ function makeFakeDb() {
       where,
       data,
     }: {
-      where: { id: string; status?: string | { in: string[] } };
+      where: {
+        id: string;
+        status?: string | { in: string[] };
+        startedAt?: Date | null;
+        claimToken?: string | null;
+      };
       data: Partial<GenRow>;
     }) => {
       const g = generations.get(where.id);
@@ -58,6 +64,14 @@ function makeFakeDb() {
         !where.status.in.includes(g.status)
       ) {
         return { count: 0 };
+      }
+      if (Object.prototype.hasOwnProperty.call(where, 'startedAt')) {
+        const current = g.startedAt ? g.startedAt.getTime() : null;
+        const expected = where.startedAt ? where.startedAt.getTime() : null;
+        if (current !== expected) return { count: 0 };
+      }
+      if (Object.prototype.hasOwnProperty.call(where, 'claimToken')) {
+        if ((g.claimToken ?? null) !== (where.claimToken ?? null)) return { count: 0 };
       }
       Object.assign(g, data);
       return { count: 1 };
@@ -82,6 +96,8 @@ function makeFakeDb() {
   };
 
   const slide = {
+    count: async ({ where }: { where: { generationId: string } }) =>
+      (slides.get(where.generationId) ?? []).length,
     deleteMany: async ({ where }: { where: { generationId: string } }) => {
       slides.delete(where.generationId);
       return { count: 0 };
@@ -107,6 +123,14 @@ function makeFakeDb() {
   };
 
   const creditTransaction = {
+    findFirst: async ({ where }: { where: { userId?: string; type?: string; reference?: string } }) =>
+      debits.find(
+        (d) =>
+          (where.userId === undefined || d.userId === where.userId) &&
+          (where.type === undefined || d.type === where.type) &&
+          (where.reference === undefined || d.reference === where.reference),
+      ) ?? null,
+    aggregate: async () => ({ _sum: { amount: debits.reduce((s, d) => s + d.amount, 0) } }),
     create: async (args: { data: { userId: string; amount: number; type: string; reference: string } }) => {
       const d = args.data;
       if (debits.some((x) => x.userId === d.userId && x.type === d.type && x.reference === d.reference)) {
@@ -114,7 +138,7 @@ function makeFakeDb() {
           'Unique constraint failed on the fields: (`userId`,`type`,`reference`)',
         ) as Error & { code?: string; meta?: { target?: string[] } };
         err.code = 'P2002';
-        err.meta = { target: ['CreditTransaction_userId_type_reference_key'] };
+        err.meta = { target: ['userId', 'type', 'reference'] };
         throw err;
       }
       debits.push(d);
@@ -124,8 +148,41 @@ function makeFakeDb() {
 
   const generationEvent = {
     create: async ({ data }: { data: { name: string; actorId: string; metadata: unknown } }) => {
+      if (events.some((e) => e.actorId === data.actorId && e.name === data.name)) {
+        const err = new Error('Unique constraint failed on GenerationEvent(actorId, name)');
+        (err as { code?: string }).code = 'P2002';
+        (err as { meta?: unknown }).meta = { target: ['actorId', 'name'] };
+        throw err;
+      }
       events.push(data);
       return data;
+    },
+    createMany: async ({
+      data,
+      skipDuplicates,
+    }: {
+      data: Array<{ name: string; actorId: string; metadata: unknown }>;
+      skipDuplicates?: boolean;
+    }) => {
+      for (const row of data) {
+        if (
+          skipDuplicates &&
+          events.some((e) => e.actorId === row.actorId && e.name === row.name)
+        ) {
+          continue;
+        }
+        if (
+          !skipDuplicates &&
+          events.some((e) => e.actorId === row.actorId && e.name === row.name)
+        ) {
+          const err = new Error('Unique constraint failed on GenerationEvent(actorId, name)');
+          (err as { code?: string }).code = 'P2002';
+          (err as { meta?: unknown }).meta = { target: ['actorId', 'name'] };
+          throw err;
+        }
+        events.push(row);
+      }
+      return { count: data.length };
     },
   };
 
@@ -183,6 +240,7 @@ function seedGeneration(ctx: ReturnType<typeof makeFakeDb>, status = 'QUEUED', s
     sourceText: 'word '.repeat(120).trim(),
     status,
     startedAt,
+    claimToken: null,
     slideCount: null,
     error: null,
     completedAt: null,
@@ -381,8 +439,36 @@ describe('P0#2 — concurrency: two claimants, one owner', () => {
       claim.acquireForProcessing(fakeClaimDb as never, id),
       claim.acquireForProcessing(fakeClaimDb as never, id),
     ]);
-    expect([a, b].filter((x) => x === 'claimed')).toHaveLength(1);
-    expect([a, b].filter((x) => x === 'skip-busy')).toHaveLength(1);
+    expect([a, b].filter((x) => x.outcome === 'claimed')).toHaveLength(1);
+    expect([a, b].filter((x) => x.outcome === 'skip-busy')).toHaveLength(1);
+  });
+
+  it('two concurrent stale reclaimers: exactly one CAS wins, each gets its own exact token', async () => {
+    const ctx = makeFakeDb();
+    const id = seedGeneration(ctx, 'PROCESSING_LLM', new Date(1_000));
+    const fakeClaimDb = {
+      generation: {
+        updateMany: ctx.db.generation.updateMany,
+        findUnique: ctx.db.generation.findUnique,
+      },
+    };
+    const now = 1_000 + claim.STALE_PROCESSING_MS + 1;
+
+    const [a, b] = await Promise.all([
+      claim.acquireForProcessing(fakeClaimDb as never, id, claim.STALE_PROCESSING_MS, now),
+      claim.acquireForProcessing(fakeClaimDb as never, id, claim.STALE_PROCESSING_MS, now),
+    ]);
+    const winners = [a, b].filter((x) => x.outcome === 'claimed') as Array<{
+      outcome: 'claimed';
+      claimToken: string;
+    }>;
+    expect(winners).toHaveLength(1);
+    expect([a, b].filter((x) => x.outcome === 'skip-busy')).toHaveLength(1);
+
+    // The winner's token is the exact token persisted in the row.
+    const row = ctx.generations.get(id)!;
+    expect(row.status).toBe('PROCESSING_LLM');
+    expect(row.claimToken).toBe(winners[0].claimToken);
   });
 
   it('second completion attempt is idempotent (unique violation -> no double debit)', async () => {
@@ -403,6 +489,170 @@ describe('P0#2 — concurrency: two claimants, one owner', () => {
       await processGeneration(ctx.db, llm as never, { generationId: id, attemptsMade: 0, maxAttempts: 3 }),
     ).toBe('completed');
     expect(ctx.debits.filter((d) => d.reference === `generation:${id}`)).toHaveLength(1);
+  });
+});
+
+describe('M007.1 — claimToken fencing', () => {
+  function claimDb(ctx: ReturnType<typeof makeFakeDb>) {
+    return {
+      generation: {
+        updateMany: ctx.db.generation.updateMany,
+        findUnique: ctx.db.generation.findUnique,
+      },
+    };
+  }
+
+  it('old worker cannot reset a newer claim (reset is token-conditional)', async () => {
+    const ctx = makeFakeDb();
+    const id = seedGeneration(ctx);
+    const db = claimDb(ctx);
+
+    const first = await claim.acquireForProcessing(
+      db as never,
+      id,
+      claim.STALE_PROCESSING_MS,
+      10_000,
+    );
+    expect(first.outcome).toBe('claimed');
+    if (first.outcome !== 'claimed') throw new Error('unreachable');
+
+    // Make the first attempt stale, then let a second worker reclaim it.
+    ctx.generations.get(id)!.startedAt = new Date(
+      10_000 - claim.STALE_PROCESSING_MS - 1,
+    );
+    const second = await claim.acquireForProcessing(
+      db as never,
+      id,
+      claim.STALE_PROCESSING_MS,
+      20_000,
+    );
+    expect(second.outcome).toBe('claimed');
+    if (second.outcome !== 'claimed') throw new Error('unreachable');
+    expect(second.claimToken).not.toBe(first.claimToken);
+
+    // The stale worker's reset must NOT touch the newer attempt.
+    await expect(
+      claim.resetForRetry(db as never, id, first.claimToken),
+    ).resolves.toBe(false);
+    const row = ctx.generations.get(id)!;
+    expect(row.status).toBe('PROCESSING_LLM');
+    expect(row.claimToken).toBe(second.claimToken);
+
+    // The newer claim can reset itself.
+    await expect(
+      claim.resetForRetry(db as never, id, second.claimToken),
+    ).resolves.toBe(true);
+    expect(ctx.generations.get(id)!.status).toBe('QUEUED');
+    expect(ctx.generations.get(id)!.claimToken).toBeNull();
+  });
+
+  it('expired worker cannot complete/debit a newer attempt whose claim replaced it', async () => {
+    const ctx = makeFakeDb();
+    const id = seedGeneration(ctx);
+
+    let release!: (value: unknown) => void;
+    const blocked = new Promise((resolve) => {
+      release = resolve;
+    });
+    const llm = {
+      async generate() {
+        return blocked;
+      },
+    };
+
+    const expiredWorker = processGeneration(ctx.db, llm as never, {
+      generationId: id,
+      attemptsMade: 0,
+      maxAttempts: 3,
+    });
+
+    // Wait until the first worker owns the row.
+    const deadline = Date.now() + 2_000;
+    while (!ctx.generations.get(id)?.claimToken && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const firstToken = ctx.generations.get(id)!.claimToken!;
+    expect(firstToken).toBeTruthy();
+
+    // A newer claimant reclaims the stale attempt while the first worker is
+    // still waiting for its LLM response.
+    ctx.generations.get(id)!.startedAt = new Date(
+      Date.now() - claim.STALE_PROCESSING_MS - 1,
+    );
+    const newer = await claim.acquireForProcessing(claimDb(ctx) as never, id);
+    expect(newer.outcome).toBe('claimed');
+    if (newer.outcome !== 'claimed') throw new Error('unreachable');
+    expect(newer.claimToken).not.toBe(firstToken);
+
+    // The old worker's LLM finally resolves, but its completion CAS uses the
+    // old token and must lose: no slides, no debit, no event, no state change.
+    release({
+      slides: validSlides(5),
+      meta: { slide_count: 5, source_language: 'en' },
+    });
+    await expect(expiredWorker).resolves.toBe('skipped');
+
+    const row = ctx.generations.get(id)!;
+    expect(row.status).toBe('PROCESSING_LLM');
+    expect(row.claimToken).toBe(newer.claimToken);
+    expect(ctx.debits).toHaveLength(0);
+    expect(ctx.slides.get(id)).toBeUndefined();
+    expect(ctx.events).toHaveLength(0);
+  });
+});
+
+describe('M007.1 — global attempt budget', () => {
+  it('invalid-JSON retry gets only the remaining budget, not a fresh one', async () => {
+    const ctx = makeFakeDb();
+    const id = seedGeneration(ctx);
+    const budgetMs = 500;
+    const startedAt = Date.now();
+    const starts: number[] = [];
+    let abortedAt = 0;
+
+    const llm = {
+      async generate(_text: string, options?: { signal?: AbortSignal }) {
+        const callIndex = starts.length;
+        starts.push(Date.now() - startedAt);
+        if (callIndex === 0) {
+          // First call consumes most of the global budget then fails as
+          // invalid JSON, forcing the single silent retry.
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          throw new Error('Invalid JSON simulated');
+        }
+        return new Promise((_resolve, reject) => {
+          const signal = options?.signal;
+          const abort = () => {
+            abortedAt = Date.now() - startedAt;
+            reject(new Error('TIMEOUT'));
+          };
+          if (signal?.aborted) {
+            abort();
+            return;
+          }
+          signal?.addEventListener('abort', abort, { once: true });
+        });
+      },
+    };
+
+    const outcome = await processGeneration(ctx.db, llm as never, {
+      generationId: id,
+      attemptsMade: 0,
+      maxAttempts: 1,
+      budgetMs,
+    });
+    const elapsed = Date.now() - startedAt;
+
+    expect(outcome).toBe('failed');
+    expect(starts).toHaveLength(2);
+    // The second call started only after the first consumed ~300ms.
+    expect(starts[1]).toBeGreaterThanOrEqual(250);
+    // Aborted at the global deadline (~500ms), not after another full budget
+    // (~800ms = 300 + 500).
+    expect(abortedAt).toBeGreaterThanOrEqual(400);
+    expect(elapsed).toBeLessThan(750);
+    expect(ctx.generations.get(id)?.status).toBe('FAILED');
+    expect(ctx.generations.get(id)?.error).toBe('TIMEOUT');
   });
 });
 

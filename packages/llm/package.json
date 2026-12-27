@@ -1,8 +1,8 @@
 {
   "name": "@slideify/llm",
   "version": "0.0.1",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "main": "dist/packages/llm/src/index.js",
+  "types": "dist/packages/llm/src/index.d.ts",
   "private": true,
   "scripts": {
     "build": "tsc -p tsconfig.json",

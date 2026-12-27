@@ -57,6 +57,10 @@ model Generation {
   error       String?
   startedAt   DateTime?
   completedAt DateTime?
+  // Fencing token (M007.1): every state transition is conditional on the
+  // token written by the worker that owns this attempt. Never re-read and
+  // reuse a token written by another claimant.
+  claimToken  String?
   createdAt   DateTime         @default(now())
   updatedAt   DateTime         @updatedAt
 

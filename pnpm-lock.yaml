@@ -98,6 +98,9 @@ importers:
       bullmq:
         specifier: ^5.23.11
         version: 5.81.5
+      express:
+        specifier: ^4.21.2
+        version: 4.22.1
       ioredis:
         specifier: ^5.4.0
         version: 5.11.1

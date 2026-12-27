@@ -77,3 +77,64 @@ jobs:
         run: pnpm test
       - name: Integration tests (real PostgreSQL 16 + Redis 7)
         run: pnpm test:integration
+
+      - name: Build (for production startup smoke)
+        run: pnpm build
+
+      - name: Production startup smoke (real entrypoint)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/api/dist/apps/api/src/main.js > /tmp/api-start.log 2>&1 &
+          PID=$!
+          cleanup() {
+            if kill -0 "$PID" 2>/dev/null; then
+              kill -TERM "$PID" 2>/dev/null || true
+              for _ in $(seq 1 10); do
+                if ! kill -0 "$PID" 2>/dev/null; then break; fi
+                sleep 1
+              done
+              kill -KILL "$PID" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3001/api/health > /tmp/health.json; then
+              ok=1
+              break
+            fi
+            if ! kill -0 "$PID" 2>/dev/null; then
+              echo "API process exited before becoming healthy"
+              cat /tmp/api-start.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+          if [ "$ok" -ne 1 ]; then
+            echo "Health check did not become ready"
+            cat /tmp/api-start.log
+            exit 1
+          fi
+
+          echo "Health response:"
+          cat /tmp/health.json
+          node -e "const b=require('fs').readFileSync('/tmp/health.json','utf8'); const j=JSON.parse(b); if(j.status!=='ok') { console.error(j); process.exit(1); }"
+
+          kill -TERM "$PID"
+          # Wait for clean shutdown; fail if it doesn't exit in time.
+          for _ in $(seq 1 15); do
+            if ! kill -0 "$PID" 2>/dev/null; then
+              wait "$PID"
+              EXIT_CODE=$?
+              echo "API exited cleanly with code $EXIT_CODE"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "API did not shut down cleanly after SIGTERM"
+          cat /tmp/api-start.log
+          exit 1
