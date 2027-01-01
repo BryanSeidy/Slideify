@@ -1037,7 +1037,7 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
     const storage = createStorageAdapter();
     for (const output of outputs) {
       const data = await storage.getObject(output.storageKey!);
-      expect(data, `${output.format} object must exist`).not.toBeNull();
+      expect(data).not.toBeNull(); // `${output.format} object must exist`
       expect(data!.length).toBe(output.size);
       if (output.format === 'PNG') {
         expect(getPngDimensions(data!)).toEqual({ width: 1080, height: 1350 });
