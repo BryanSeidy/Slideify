@@ -101,13 +101,25 @@ model Output {
   generationId String
   generation   Generation   @relation(fields: [generationId], references: [id], onDelete: Cascade)
   format       OutputFormat
-  url          String
-  expiresAt    DateTime
+  // M008 : la clé de stockage stable est la source de vérité. `url` ne
+  // contient plus que d'éventuelles anciennes URLs signées (historique) et
+  // n'est jamais renvoyée telle quelle à l'utilisateur.
+  storageKey   String?      @unique
+  slideOrder   Int?
+  url          String?
+  // Date d'expiration de rétention (D-20). Nullable pour les lignes
+  // historiques antérieures à M008.
+  expiresAt    DateTime?
   size         Int
+  available    Boolean      @default(true)
   createdAt    DateTime     @default(now())
 
   @@index([generationId])
   @@index([expiresAt])
+  @@index([available])
+  // Unicité par format : index uniques partiels dans la migration
+  // 20251008_m008_rendering_storage (un PNG par (generationId, slideOrder),
+  // un ZIP et un PDF par génération).
 }
 
 enum OutputFormat {
