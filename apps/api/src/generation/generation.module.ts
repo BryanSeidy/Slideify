@@ -3,7 +3,8 @@ import { BullModule } from '@nestjs/bullmq';
 import { PrismaModule } from '../prisma/prisma.module';
 import { AuthModule } from '../auth/auth.module';
 import { GenerationController } from './generation.controller';
-import { GenerationService } from './generation.service';
+import { GenerationService, STORAGE_ADAPTER } from './generation.service';
+import { createStorageAdapter } from '@slideify/renderer';
 
 @Module({
   imports: [
@@ -20,7 +21,15 @@ import { GenerationService } from './generation.service';
     }),
   ],
   controllers: [GenerationController],
-  providers: [GenerationService],
+  providers: [
+    GenerationService,
+    {
+      // Private storage (M008). Creation fails fast if a Supabase provider is
+      // explicitly configured but incomplete — API startup refuses to run.
+      provide: STORAGE_ADAPTER,
+      useFactory: () => createStorageAdapter(),
+    },
+  ],
   exports: [GenerationService],
 })
 export class GenerationModule {}
