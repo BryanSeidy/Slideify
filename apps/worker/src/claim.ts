@@ -109,7 +109,9 @@ export async function acquireForProcessing(
           startedAt: current.startedAt,
         },
         data: {
-          status: GenerationStatus.PROCESSING_LLM,
+          // M008 : une génération reprise en PROCESSING_RENDER reste en rendu
+          // (les slides sont déjà persistées, le LLM ne doit pas être rappelé).
+          status: current.status,
           startedAt: new Date(now),
           claimToken: staleToken,
         },
@@ -134,10 +136,13 @@ export async function resetForRetry(
   generationId: string,
   claimToken: string,
 ): Promise<boolean> {
+  // M008 : un échec de rendu/stockage remet la génération en QUEUED tout
+  // comme un échec LLM. Au redelivery, le worker retrouve les slides déjà
+  // persistées et reprend au rendu sans rappeler le LLM.
   const reset = await db.generation.updateMany({
     where: {
       id: generationId,
-      status: GenerationStatus.PROCESSING_LLM,
+      status: { in: [GenerationStatus.PROCESSING_LLM, GenerationStatus.PROCESSING_RENDER] },
       claimToken,
     },
     data: { status: GenerationStatus.QUEUED, startedAt: null, claimToken: null },

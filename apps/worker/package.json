@@ -13,6 +13,7 @@
     "@prisma/client": "^5.22.0",
     "@slideify/config": "workspace:",
     "@slideify/llm": "workspace:",
+    "@slideify/renderer": "workspace:",
     "@slideify/schema": "workspace:",
     "@slideify/shared": "workspace:",
     "bullmq": "^5.23.11",

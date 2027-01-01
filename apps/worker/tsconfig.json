@@ -17,6 +17,9 @@
       ],
       "@slideify/schema": [
         "../../packages/schema/src"
+      ],
+      "@slideify/renderer": [
+        "../../packages/renderer/src"
       ]
     }
   },

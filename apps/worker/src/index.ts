@@ -4,7 +4,9 @@ import { createLLMProvider } from '@slideify/llm';
 import { prisma } from '@slideify/schema';
 import { GenerationJobSchema, GenerationStatus } from '@slideify/shared';
 import { Logger } from './utils/logger';
-import { processGeneration } from './processor';
+import { processGeneration, createDefaultProcessDeps } from './processor';
+import { reconcileStorage } from './storage-reconciler';
+import { createStorageAdapter } from '@slideify/renderer';
 import { MAX_ATTEMPTS } from './claim';
 
 export interface WorkerHandle {
@@ -19,6 +21,8 @@ export const ABSOLUTE_CEILING_MS = 5 * 60 * 1000;
 export const REAPER_INTERVAL_MS = 60 * 1000;
 /** Ré-enfilage des générations QUEUED : périodique, jamais uniquement au boot. */
 export const RECONCILE_INTERVAL_MS = 60 * 1000;
+/** Réconciliation de stockage (M006 invariant 5) : horaire. */
+export const STORAGE_RECONCILE_INTERVAL_MS = 60 * 60 * 1000;
 
 const ACTIVE_STATUSES: GenerationStatus[] = [
   GenerationStatus.QUEUED,
@@ -140,6 +144,10 @@ export async function main(options: WorkerMainOptions = {}): Promise<WorkerHandl
   // Fail before accepting jobs if a non-mock provider is configured but not
   // implemented. Never silently fall back to mock.
   const llmProvider = createLLMProvider();
+  // M008 : le stockage est créé au démarrage ; une config Supabase explicite
+  // mais incomplète fait échouer le démarrage (aucun repli local silencieux).
+  const processDeps = createDefaultProcessDeps();
+  const storageAdapter = createStorageAdapter();
 
   const connection = {
     host: config.redis.host,
@@ -189,11 +197,16 @@ export async function main(options: WorkerMainOptions = {}): Promise<WorkerHandl
           ? job.opts.attempts
           : MAX_ATTEMPTS;
 
-      return processGeneration(prisma, llmProvider, {
-        generationId: parsed.data.generationId,
-        attemptsMade,
-        maxAttempts,
-      });
+      return processGeneration(
+        prisma,
+        llmProvider,
+        {
+          generationId: parsed.data.generationId,
+          attemptsMade,
+          maxAttempts,
+        },
+        processDeps,
+      );
     },
     { connection, concurrency: 1 },
   );
@@ -220,11 +233,37 @@ export async function main(options: WorkerMainOptions = {}): Promise<WorkerHandl
   const close = async () => {
     clearInterval(reaperInterval);
     clearInterval(reconcileInterval);
+    clearInterval(storageReconcileInterval);
+    clearTimeout(initialStorageReconcile);
     clearTimeout(initialReaper);
     await worker.close();
     await queue.close();
     await prisma.$disconnect();
   };
+
+  // M006 invariant 5 : réconciliation de stockage horaire (délai de grâce 1 h
+  // intégré dans reconcileStorage). Jamais deux passages concurrents.
+  let storageReconciling = false;
+  const runStorageReconcile = () => {
+    if (storageReconciling) return;
+    storageReconciling = true;
+    void reconcileStorage(prisma as never, storageAdapter)
+      .then((summary) => {
+        if (summary.orphanObjectsDeleted > 0 || summary.expiredOutputs > 0 || summary.missingOutputsMarked > 0) {
+          logger.info(
+            `storage-reconciler: ${summary.orphanObjectsDeleted} orphan(s) deleted, ${summary.expiredOutputs} expired, ${summary.missingOutputsMarked} missing`,
+          );
+        }
+      })
+      .catch((error) => {
+        logger.error(`Storage reconciler error: ${error}`);
+      })
+      .finally(() => {
+        storageReconciling = false;
+      });
+  };
+  const storageReconcileInterval = setInterval(runStorageReconcile, STORAGE_RECONCILE_INTERVAL_MS);
+  const initialStorageReconcile = setTimeout(runStorageReconcile, 30_000);
 
   logger.info('Worker connected to BullMQ queue (single consumer: apps/worker)');
   return { worker, queue, close };
