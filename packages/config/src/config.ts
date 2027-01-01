@@ -25,10 +25,13 @@ export interface Config {
     secret: string;
   };
   storage: {
-    endpoint: string | undefined;
-    bucket: string | undefined;
-    region: string | undefined;
-    publicUrl: string | undefined;
+    provider: 'local' | 'supabase';
+    localDir: string;
+    supabaseUrl: string | undefined;
+    supabaseServiceRoleKey: string | undefined;
+    bucket: string;
+    signedUrlTtlSeconds: number;
+    retentionDays: number;
   };
   payments: {
     provider: string;
@@ -66,10 +69,13 @@ function buildConfig(): Config {
       secret: env.AUTH_SECRET,
     },
     storage: {
-      endpoint: env.STORAGE_ENDPOINT,
-      bucket: env.STORAGE_BUCKET,
-      region: env.STORAGE_REGION,
-      publicUrl: env.STORAGE_PUBLIC_URL,
+      provider: env.STORAGE_PROVIDER,
+      localDir: env.STORAGE_LOCAL_DIR,
+      supabaseUrl: env.SUPABASE_URL,
+      supabaseServiceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY,
+      bucket: env.SUPABASE_STORAGE_BUCKET,
+      signedUrlTtlSeconds: env.STORAGE_SIGNED_URL_TTL_SECONDS,
+      retentionDays: env.FILE_RETENTION_DAYS,
     },
     payments: {
       provider: env.PAYMENT_PROVIDER,
