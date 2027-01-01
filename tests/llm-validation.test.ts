@@ -4,7 +4,21 @@ process.env.AUTH_SECRET = process.env.AUTH_SECRET || 'unit-test-secret-012345678
 process.env.AI_PROVIDER = 'mock';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { processGeneration } = require('../apps/worker/src/processor');
+const { processGeneration: processGenerationRaw } = require('../apps/worker/src/processor');
+
+// M008 : rendu/stockage factices (le vrai Puppeteer est couvert par m008-rendering.test.ts).
+const fakeProcessDeps = {
+  async renderCarousel(slides: Array<{ order: number }>) {
+    return {
+      pngs: slides.map((s) => Buffer.from(`fake-png-${s.order}`)),
+      pdf: Buffer.from('fake-pdf'),
+    };
+  },
+  storage: { async upload() { /* noop */ } },
+};
+function processGeneration(db: unknown, llm: unknown, input: unknown, deps?: unknown) {
+  return processGenerationRaw(db, llm, input, deps ?? fakeProcessDeps);
+}
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { InvalidJSONResponseError } = require('../packages/llm/src/providers');
 
@@ -41,7 +55,10 @@ function makeDb() {
     },
     aggregate: async () => ({ _sum: { amount: 3 - debits.length } }),
   };
+  const outputs: Array<Record<string, unknown>> = [];
   const slide = {
+    count: async () => (slides.get('gen_1') ?? []).length,
+    findMany: async () => [...(slides.get('gen_1') ?? [])].sort((a, b) => a.order - b.order),
     deleteMany: async () => ({ count: 0 }),
     createMany: async ({ data }: { data: SlideOut[] }) => {
       const list = data.map((s) => ({ order: s.order, title: s.title, body: s.body }));
@@ -50,13 +67,23 @@ function makeDb() {
     },
   };
   const generationEvent = {
+    findFirst: async () =>
+      (events as Array<{ name: string }>).find((e) => e.name === 'user_activated') ?? null,
     create: async ({ data }: { data: unknown }) => (events.push(data), data),
     createMany: async ({ data }: { data: unknown[] }) => (events.push(...data), { count: data.length }),
+  };
+  const output = {
+    count: async () => outputs.length,
+    createMany: async ({ data }: { data: Array<Record<string, unknown>> }) => {
+      outputs.push(...data);
+      return { count: data.length };
+    },
   };
   const api = {
     generation,
     creditTransaction,
     slide,
+    output,
     generationEvent,
     $queryRawUnsafe: async () => [],
     $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(api),
