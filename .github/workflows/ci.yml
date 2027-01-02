@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, develop, 'fix/**']
+    branches: [main, develop, 'fix/**', 'feat/**']
   pull_request:
     branches: [main, develop]
 
@@ -73,6 +73,9 @@ jobs:
       - run: pnpm db:generate
       - name: Apply all migrations to real PostgreSQL
         run: pnpm --filter @slideify/schema db:migrate:deploy
+      - name: Install Chromium for Puppeteer (M008 real rendering)
+        working-directory: packages/renderer
+        run: pnpm exec puppeteer browsers install chrome
       - name: Unit tests (no DB required)
         run: pnpm test
       - name: Integration tests (real PostgreSQL 16 + Redis 7)

@@ -19,6 +19,11 @@ import { Queue, Worker } from 'bullmq';
 import { CreditTransactionType, GenerationStatus } from '@prisma/client';
 import { config } from '@slideify/config';
 import { prisma } from '@slideify/schema';
+import {
+  createStorageAdapter,
+  getPdfInfo,
+  getPngDimensions,
+} from '@slideify/renderer';
 import { MockProvider } from '@slideify/llm';
 import { AppModule } from '../apps/api/src/app.module';
 import { HttpExceptionFilter } from '../apps/api/src/common/errors/http-exception.filter';
@@ -128,7 +133,8 @@ async function registerUser(app: INestApplication, baseUrl: string) {
 
 async function waitForTerminal(
   generationId: string,
-  timeoutMs = 30_000,
+  // M008 : le rendu Puppeteer réel (PNG+PDF) allonge le parcours complet.
+  timeoutMs = 180_000,
 ): Promise<{ status: GenerationStatus; error: string | null }> {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
@@ -334,6 +340,14 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
       where: { actorId: user.userId, name: 'user_activated' },
     });
     expect(activations).toHaveLength(1);
+
+    // M008 : Output persistés, objets présents, jamais COMPLETED sans fichiers.
+    const outputs = await prisma.output.findMany({ where: { generationId: id } });
+    const slideCount = generation!.slideCount!;
+    expect(outputs.filter((o) => o.format === 'PNG')).toHaveLength(slideCount);
+    expect(outputs.filter((o) => o.format === 'PDF')).toHaveLength(1);
+    expect(outputs.filter((o) => o.format === 'ZIP')).toHaveLength(1);
+    expect(outputs.every((o) => o.available && o.storageKey && o.expiresAt && o.expiresAt > new Date())).toBe(true);
 
     // E-18 / D-02 : sourceText absent de l'historique ET du statut COMPLETED.
     const history = await call(baseUrl, 'GET', '/generations', {
@@ -881,7 +895,7 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
       // BullMQ getJob() resolves to undefined when the job is not yet visible.
       expect(await realQueue.getJob(id)).toBeUndefined();
 
-      const terminal = await waitForTerminal(id, 30_000);
+      const terminal = await waitForTerminal(id, 180_000);
       expect(terminal.status).toBe(GenerationStatus.COMPLETED);
       expect(terminal.error).toBeNull();
       const final = await prisma.generation.findUnique({ where: { id } });
@@ -917,7 +931,7 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
         },
       });
 
-      const terminal = await waitForTerminal(generation.id, 20_000);
+      const terminal = await waitForTerminal(generation.id, 180_000);
       expect(terminal.status).toBe(GenerationStatus.COMPLETED);
 
       // Deterministic jobId: one job, and repeated reconciliation is a no-op.
@@ -989,5 +1003,109 @@ describe('M007 — intégration réelle PostgreSQL 16 + Redis 7 + Nest HTTP', ()
     const released = await prisma.generation.findUnique({ where: { id: generation.id } });
     expect(released?.status).toBe(GenerationStatus.QUEUED);
     expect(released?.claimToken).toBeNull();
+  });
+
+  it('M008 : fichiers réels vérifiables, endpoints propriétaire, unicités partielles', async () => {
+    const user = await registerUser(app, baseUrl);
+    const other = await registerUser(app, baseUrl);
+    const created = await call(baseUrl, 'POST', '/generations', {
+      token: user.token,
+      body: { sourceText: SOURCE_TEXT },
+    });
+    expect(created.status).toBe(201);
+    const id = created.body.generationId as string;
+
+    const worker = startTestWorker();
+    try {
+      expect((await waitForTerminal(id)).status).toBe(GenerationStatus.COMPLETED);
+    } finally {
+      await worker.close();
+    }
+
+    const generation = await prisma.generation.findUnique({ where: { id } });
+    const n = generation!.slideCount!;
+    const outputs = await prisma.output.findMany({
+      where: { generationId: id },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(outputs).toHaveLength(n + 2);
+    expect(
+      outputs.filter((o) => o.format === 'PNG').map((o) => o.slideOrder).sort((a, b) => (a ?? 0) - (b ?? 0)),
+    ).toEqual(Array.from({ length: n }, (_, i) => i + 1));
+
+    // Objets réels dans le stockage local (CI) : dimensions/format vérifiés.
+    const storage = createStorageAdapter();
+    for (const output of outputs) {
+      const data = await storage.getObject(output.storageKey!);
+      expect(data).not.toBeNull(); // `${output.format} object must exist`
+      expect(data!.length).toBe(output.size);
+      if (output.format === 'PNG') {
+        expect(getPngDimensions(data!)).toEqual({ width: 1080, height: 1350 });
+      }
+      if (output.format === 'PDF') {
+        const info = getPdfInfo(data!);
+        expect(info.pages).toBe(n);
+        expect(info.width! / info.height!).toBeCloseTo(1080 / 1350, 1);
+      }
+    }
+
+    // Unicités partielles en base : un 2e ZIP pour la même génération est rejeté.
+    const zip = outputs.find((o) => o.format === 'ZIP')!;
+    await expect(
+      prisma.output.create({
+        data: {
+          generationId: id,
+          format: 'ZIP',
+          storageKey: `generations/${id}/carousel-2.zip`,
+          size: 1,
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'P2002' });
+
+    // Endpoints : propriétaire OK, autre utilisateur → 404 indifférencié, aucun storageKey.
+    const listed = await call(baseUrl, 'GET', `/generations/${id}/outputs`, { token: user.token });
+    expect(listed.status).toBe(200);
+    expect(listed.body.outputs).toHaveLength(n + 2);
+    expect(listed.body.filesAvailable).toBe(true);
+    const listedJson = JSON.stringify(listed.body);
+    expect(listedJson).not.toContain('carousel.zip');
+    expect(listedJson).not.toContain('storageKey');
+
+    const crossListed = await call(baseUrl, 'GET', `/generations/${id}/outputs`, { token: other.token });
+    expect(crossListed.status).toBe(404);
+    expect(crossListed.body.code).toBe('NOT_FOUND');
+
+    const png = outputs.find((o) => o.format === 'PNG' && o.slideOrder === 1)!;
+    const downloadResponse = await fetch(
+      `${baseUrl}${PREFIX}/generations/${id}/outputs/${png.id}/download`,
+      { headers: { authorization: `Bearer ${user.token}` } },
+    );
+    expect(downloadResponse.status).toBe(200);
+    expect(downloadResponse.headers.get('content-type')).toContain('image/png');
+    const downloaded = Buffer.from(await downloadResponse.arrayBuffer());
+    expect(getPngDimensions(downloaded)).toEqual({ width: 1080, height: 1350 });
+
+    const crossDownload = await call(
+      baseUrl,
+      'GET',
+      `/generations/${id}/outputs/${png.id}/download`,
+      { token: other.token },
+    );
+    expect(crossDownload.status).toBe(404);
+
+    // Expiration de rétention simulée → 410 FILE_EXPIRED, historique cohérent.
+    await prisma.output.update({
+      where: { id: png.id },
+      data: { expiresAt: new Date(Date.now() - 1000) },
+    });
+    const expiredDownload = await call(
+      baseUrl,
+      'GET',
+      `/generations/${id}/outputs/${png.id}/download`,
+      { token: user.token },
+    );
+    expect(expiredDownload.status).toBe(410);
+    expect(expiredDownload.body.code).toBe('FILE_EXPIRED');
+    expect(zip.id).toBeTruthy();
   });
 });

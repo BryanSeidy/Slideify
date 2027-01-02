@@ -23,10 +23,17 @@ const envSchema = z.object({
     .string()
     .min(32, 'AUTH_SECRET doit contenir au moins 32 caractères'),
 
-  STORAGE_ENDPOINT: z.string().optional(),
-  STORAGE_BUCKET: z.string().optional(),
-  STORAGE_REGION: z.string().optional(),
-  STORAGE_PUBLIC_URL: z.string().optional(),
+  // M008 — stockage privé. `local` = dev/tests ; `supabase` = bucket privé.
+  // Un fournisseur explicitement sélectionné mais incomplet doit faire échouer
+  // le démarrage : aucun repli silencieux vers le disque local.
+  STORAGE_PROVIDER: z.enum(['local', 'supabase']).default('local'),
+  STORAGE_LOCAL_DIR: z.string().default('./outputs'),
+  SUPABASE_URL: z.string().url().optional(),
+  SUPABASE_SERVICE_ROLE_KEY: z.string().min(1).optional(),
+  SUPABASE_STORAGE_BUCKET: z.string().default('slideify-outputs'),
+  STORAGE_SIGNED_URL_TTL_SECONDS: z.coerce.number().int().positive().default(86400),
+  // D-20 : rétention proposée de 90 jours, configurable (décision owner O-7).
+  FILE_RETENTION_DAYS: z.coerce.number().int().positive().default(90),
 
   PAYMENT_PROVIDER: z.string().default('stripe'),
   PAYMENT_SECRET_KEY: z.string().optional(),
@@ -38,13 +45,32 @@ const envSchema = z.object({
   SLIDEIFY_CREDITS_FREE: z.string().default('3'),
 });
 
-export type Env = z.infer<typeof envSchema>;
+const envSchemaWithStorageGuard = envSchema.superRefine((env, ctx) => {
+  if (env.STORAGE_PROVIDER === 'supabase') {
+    if (!env.SUPABASE_URL) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SUPABASE_URL'],
+        message: 'SUPABASE_URL is required when STORAGE_PROVIDER=supabase',
+      });
+    }
+    if (!env.SUPABASE_SERVICE_ROLE_KEY) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SUPABASE_SERVICE_ROLE_KEY'],
+        message: 'SUPABASE_SERVICE_ROLE_KEY is required when STORAGE_PROVIDER=supabase',
+      });
+    }
+  }
+});
+
+export type Env = z.infer<typeof envSchemaWithStorageGuard>;
 
 let cachedEnv: Env | null = null;
 
 export function getEnv(): Env {
   if (cachedEnv) return cachedEnv;
-  cachedEnv = envSchema.parse(process.env);
+  cachedEnv = envSchemaWithStorageGuard.parse(process.env);
   return cachedEnv;
 }
 

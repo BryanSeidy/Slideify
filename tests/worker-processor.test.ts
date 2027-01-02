@@ -9,7 +9,28 @@ process.env.AI_PROVIDER = 'mock';
 // NOTE: jest sets NODE_ENV=test when unset; mock markers stay active here.
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { processGeneration } = require('../apps/worker/src/processor');
+const { processGeneration: processGenerationRaw } = require('../apps/worker/src/processor');
+
+// M008 : les tests historiques du pipeline injectent un rendu/stockage factices
+// (le vrai Puppeteer est couvert par tests/m008-rendering.test.ts).
+const fakeProcessDeps = {
+  retentionDays: 90,
+  async renderCarousel(slides: Array<{ order: number }>) {
+    return {
+      pngs: slides.map((s) => Buffer.from(`fake-png-${s.order}`)),
+      pdf: Buffer.from('fake-pdf'),
+    };
+  },
+  storage: {
+    objects: new Map<string, Buffer>(),
+    async upload(key: string, buffer: Buffer) {
+      this.objects.set(key, buffer);
+    },
+  },
+};
+function processGeneration(db: unknown, llm: unknown, input: unknown, deps?: unknown) {
+  return processGenerationRaw(db, llm, input, deps ?? fakeProcessDeps);
+}
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const claim = require('../apps/worker/src/claim');
 
@@ -41,6 +62,7 @@ function makeFakeDb() {
   const slides = new Map<string, SlideRow[]>();
   const debits: Array<{ userId: string; amount: number; type: string; reference: string }> = [];
   const events: Array<{ name: string; actorId: string; metadata: unknown }> = [];
+  const outputs = new Map<string, Array<Record<string, unknown>>>();
 
   const generation = {
     updateMany: async ({
@@ -98,6 +120,8 @@ function makeFakeDb() {
   const slide = {
     count: async ({ where }: { where: { generationId: string } }) =>
       (slides.get(where.generationId) ?? []).length,
+    findMany: async ({ where }: { where: { generationId: string } }) =>
+      [...(slides.get(where.generationId) ?? [])].sort((a, b) => a.order - b.order),
     deleteMany: async ({ where }: { where: { generationId: string } }) => {
       slides.delete(where.generationId);
       return { count: 0 };
@@ -146,7 +170,37 @@ function makeFakeDb() {
     },
   };
 
+  const output = {
+    count: async ({ where }: { where: { generationId: string } }) =>
+      (outputs.get(where.generationId) ?? []).length,
+    createMany: async ({
+      data,
+      skipDuplicates,
+    }: {
+      data: Array<Record<string, unknown> & { generationId: string; format: string; slideOrder?: number | null }>;
+      skipDuplicates?: boolean;
+    }) => {
+      for (const row of data) {
+        const list = outputs.get(row.generationId) ?? [];
+        const clash = list.some(
+          (o) =>
+            o.format === row.format &&
+            (row.format === 'PNG' ? o.slideOrder === row.slideOrder : true),
+        );
+        if (clash) {
+          if (skipDuplicates) continue;
+          throw new Error('Unique constraint failed on Output partial index');
+        }
+        list.push({ ...row, id: `out_${list.length}` });
+        outputs.set(row.generationId, list);
+      }
+      return { count: data.length };
+    },
+  };
+
   const generationEvent = {
+    findFirst: async ({ where }: { where: { actorId: string; name: string } }) =>
+      events.find((e) => e.actorId === where.actorId && e.name === where.name) ?? null,
     create: async ({ data }: { data: { name: string; actorId: string; metadata: unknown } }) => {
       if (events.some((e) => e.actorId === data.actorId && e.name === data.name)) {
         const err = new Error('Unique constraint failed on GenerationEvent(actorId, name)');
@@ -189,6 +243,7 @@ function makeFakeDb() {
   const db = {
     generation,
     slide,
+    output,
     creditTransaction: {
       ...creditTransaction,
       aggregate: async ({ where }: { where: { userId: string } }) => ({
@@ -207,19 +262,25 @@ function makeFakeDb() {
       const snapSlides = new Map([...slides.entries()].map(([k, v]) => [k, [...v]] as const));
       const snapDebits = [...debits];
       const snapEvents = [...events];
+      const snapOutputs = new Map([...outputs.entries()].map(([k, v]) => [k, [...v]] as const));
+      // Snapshots must be deep for generation rows: updateMany mutates in place.
+      const snapGenRows = new Map([...generations.entries()].map(([k, v]) => [k, { ...v }] as const));
       try {
         return await fn({
           generation,
           slide,
+          output,
           creditTransaction: db.creditTransaction,
           generationEvent,
           $queryRawUnsafe: db.$queryRawUnsafe,
         });
       } catch (e) {
         generations.clear();
-        for (const [k, v] of snapGen) generations.set(k, v);
+        for (const [k, v] of snapGenRows) generations.set(k, v);
         slides.clear();
         for (const [k, v] of snapSlides) slides.set(k, [...v]);
+        outputs.clear();
+        for (const [k, v] of snapOutputs) outputs.set(k, [...v]);
         debits.length = 0;
         debits.push(...snapDebits);
         events.length = 0;
@@ -229,7 +290,7 @@ function makeFakeDb() {
     },
   };
 
-  return { db: db as unknown as PrismaClient, generations, slides, debits, events };
+  return { db: db as unknown as PrismaClient, generations, slides, debits, events, outputs };
 }
 
 function seedGeneration(ctx: ReturnType<typeof makeFakeDb>, status = 'QUEUED', startedAt: Date | null = null) {

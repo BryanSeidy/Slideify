@@ -1,10 +1,13 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Prisma } from '@prisma/client';
 import type { Queue } from 'bullmq';
 import { PrismaService } from '../prisma/prisma.service';
 import { GenerationStatus, countWords } from '@slideify/shared';
+import type { StorageAdapter } from '@slideify/renderer';
 import {
+  FileExpiredError,
+  FileUnavailableError,
   GenerationInProgressError,
   InputTooLongError,
   InputTooShortError,
@@ -13,10 +16,48 @@ import {
   QueueUnavailableError,
 } from '../common/errors/http-error';
 
+/** DI token for the private storage adapter (M008). */
+export const STORAGE_ADAPTER = 'STORAGE_ADAPTER';
+
+interface OutputRow {
+  id: string;
+  format: string;
+  storageKey: string | null;
+  slideOrder: number | null;
+  expiresAt: Date | null;
+  size: number;
+  available: boolean;
+  createdAt: Date;
+}
+
+const OUTPUT_CONTENT_TYPES: Record<string, string> = {
+  PNG: 'image/png',
+  PDF: 'application/pdf',
+  ZIP: 'application/zip',
+};
+
+function outputFileName(output: { format: string; slideOrder: number | null }): string {
+  if (output.format === 'PNG') return `slide-${String(output.slideOrder ?? 1).padStart(2, '0')}.png`;
+  if (output.format === 'PDF') return 'carousel.pdf';
+  return 'carousel.zip';
+}
+
+function isExpired(output: { expiresAt: Date | null }, now: number): boolean {
+  return output.expiresAt !== null && output.expiresAt.getTime() <= now;
+}
+
 export interface GenerationStatusResult {
   id: string;
   status: GenerationStatus;
   slideCount?: number;
+  filesAvailable?: boolean;
+  outputs?: Array<{
+    id: string;
+    format: string;
+    slideOrder?: number;
+    available: boolean;
+    expired: boolean;
+  }>;
   error?: string;
   sourceText?: string;
   createdAt: Date;
@@ -136,10 +177,45 @@ export function isDefinitiveQueueRejection(
 
 @Injectable()
 export class GenerationService implements GenerationServiceInterface {
+  private cachedStorage: StorageAdapter | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     @InjectQueue('generation') private readonly generationQueue: Queue,
+    @Optional() @Inject(STORAGE_ADAPTER) private readonly injectedStorage?: StorageAdapter,
   ) {}
+
+  private storage(): StorageAdapter {
+    if (!this.cachedStorage) {
+      if (this.injectedStorage) {
+        this.cachedStorage = this.injectedStorage;
+      } else {
+        // Lazy require: importing this service (e.g. pure queue-classification
+        // unit tests) must not pull in Puppeteer/config/env parsing. The
+        // Nest module factory eagerly creates the adapter at startup, so in
+        // production this path is only a safety net.
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { createStorageAdapter } = require('@slideify/renderer') as typeof import('@slideify/renderer');
+        this.cachedStorage = createStorageAdapter();
+      }
+    }
+    return this.cachedStorage;
+  }
+
+  /** DB-level availability (flag + retention), before probing the object store. */
+  private dbAvailable(output: OutputRow, now: number): boolean {
+    return Boolean(output.available) && !isExpired(output, now);
+  }
+
+  /** An output is only presented as downloadable if its object really exists. */
+  private async effectivelyAvailable(output: OutputRow, now: number): Promise<boolean> {
+    if (!this.dbAvailable(output, now) || !output.storageKey) return false;
+    try {
+      return await this.storage().exists(output.storageKey);
+    } catch {
+      return false;
+    }
+  }
 
   /**
    * Crée la génération dans une transaction verrouillée par utilisateur,
@@ -373,6 +449,19 @@ export class GenerationService implements GenerationServiceInterface {
         error: true,
         createdAt: true,
         sourceText: true,
+        outputs: {
+          select: {
+            id: true,
+            format: true,
+            storageKey: true,
+            slideOrder: true,
+            expiresAt: true,
+            size: true,
+            available: true,
+            createdAt: true,
+          },
+          orderBy: [{ slideOrder: 'asc' }, { createdAt: 'asc' }],
+        },
       },
     });
 
@@ -381,10 +470,21 @@ export class GenerationService implements GenerationServiceInterface {
       throw new NotFoundError('Génération introuvable.');
     }
 
+    const now = Date.now();
+    const outputs = ((generation as { outputs?: OutputRow[] }).outputs ?? []).map((o) => ({
+      id: o.id,
+      format: o.format,
+      slideOrder: o.slideOrder ?? undefined,
+      available: this.dbAvailable(o, now) && Boolean(o.storageKey),
+      expired: isExpired(o, now),
+    }));
+
     return {
       id: generation.id,
       status: generation.status as GenerationStatus,
       slideCount: generation.slideCount ?? undefined,
+      filesAvailable: outputs.some((o) => o.available),
+      outputs,
       error: generation.error ?? undefined,
       // D-02 : sourceText n'est renvoyé qu'au propriétaire d'une génération
       // FAILED, pour préremplir "Réessayer" après rechargement de page.
@@ -406,7 +506,9 @@ export class GenerationService implements GenerationServiceInterface {
         error: true,
         createdAt: true,
         completedAt: true,
-        outputs: { select: { expiresAt: true } },
+        outputs: {
+          select: { expiresAt: true, available: true, storageKey: true, id: true },
+        },
         slides: {
           orderBy: { order: 'asc' },
           take: 1,
@@ -416,19 +518,187 @@ export class GenerationService implements GenerationServiceInterface {
     });
 
     const now = Date.now();
-    return generations.map((g) => ({
-      id: g.id,
-      status: g.status,
-      slideCount: g.slideCount,
-      error: g.error,
-      createdAt: g.createdAt,
-      completedAt: g.completedAt,
-      title: g.slides[0]?.title ?? null,
-      filesAvailable: g.outputs.some(
-        (o) => !o.expiresAt || o.expiresAt.getTime() > now,
-      ),
-      // sourceText est volontairement absent de la liste (E-18).
-    }));
+    // Historique basé sur l'état réel des Output : un fichier expiré,
+    // marqué indisponible ou dont l'objet a disparu n'est jamais présenté
+    // comme disponible.
+    return Promise.all(
+      generations.map(async (g) => {
+        const outputs = (g.outputs ?? []) as Array<
+          OutputRow & { id: string }
+        >;
+        const checks = await Promise.all(
+          outputs.map((o) => this.effectivelyAvailable(o, now)),
+        );
+        return {
+          id: g.id,
+          status: g.status,
+          slideCount: g.slideCount,
+          error: g.error,
+          createdAt: g.createdAt,
+          completedAt: g.completedAt,
+          title: g.slides[0]?.title ?? null,
+          filesAvailable: checks.some(Boolean),
+          filesExpired:
+            outputs.length > 0 && outputs.every((o) => isExpired(o, now)),
+          // sourceText est volontairement absent de la liste (E-18).
+        };
+      }),
+    );
+  }
+
+  /**
+   * Liste les livrables d'une génération appartenant à l'utilisateur.
+   * La possession est vérifiée sur chaque appel ; ni storageKey ni secret
+   * ne sont exposés. Pour Supabase, une URL signée fraîche (24 h par défaut)
+   * est mintée à la demande ; pour le stockage local, l'URL pointe vers
+   * l'endpoint de téléchargement authentifié.
+   */
+  async listOutputs(
+    generationId: string,
+    userId: string,
+  ): Promise<{
+    generationId: string;
+    status: GenerationStatus;
+    filesAvailable: boolean;
+    outputs: Array<{
+      id: string;
+      format: string;
+      slideOrder?: number;
+      size: number;
+      createdAt: Date;
+      expiresAt?: Date;
+      available: boolean;
+      expired: boolean;
+      downloadUrl?: string;
+    }>;
+  }> {
+    const generation = await this.prisma.generation.findFirst({
+      where: { id: generationId, userId },
+      select: {
+        id: true,
+        status: true,
+        outputs: {
+          select: {
+            id: true,
+            format: true,
+            storageKey: true,
+            slideOrder: true,
+            expiresAt: true,
+            size: true,
+            available: true,
+            createdAt: true,
+          },
+          orderBy: [{ slideOrder: 'asc' }, { createdAt: 'asc' }],
+        },
+      },
+    });
+    if (!generation) {
+      throw new NotFoundError('Génération introuvable.');
+    }
+
+    const now = Date.now();
+    const storage = this.storage();
+    const rows = ((generation as { outputs?: OutputRow[] }).outputs ?? []);
+    const outputs = await Promise.all(
+      rows.map(async (o) => {
+        const expired = isExpired(o, now);
+        const available = await this.effectivelyAvailable(o, now);
+        let downloadUrl: string | undefined;
+        if (available && o.storageKey) {
+          downloadUrl =
+            storage.kind === 'supabase'
+              ? await storage.getSignedUrl(o.storageKey)
+              : `/api/generations/${generationId}/outputs/${o.id}/download`;
+        }
+        return {
+          id: o.id,
+          format: o.format,
+          ...(o.slideOrder !== null && o.slideOrder !== undefined
+            ? { slideOrder: o.slideOrder }
+            : {}),
+          size: o.size,
+          createdAt: o.createdAt,
+          ...(o.expiresAt ? { expiresAt: o.expiresAt } : {}),
+          available,
+          expired,
+          ...(downloadUrl ? { downloadUrl } : {}),
+        };
+      }),
+    );
+
+    return {
+      generationId,
+      status: generation.status as GenerationStatus,
+      filesAvailable: outputs.some((o) => o.available),
+      outputs,
+    };
+  }
+
+  /**
+   * Prépare un téléchargement après vérification stricte de propriété.
+   * Supabase → redirection vers une URL signée fraîche ; local → l'objet est
+   * lu côté serveur et streamé par le contrôleur (jamais de chemin disque).
+   */
+  async getOutputForDownload(
+    generationId: string,
+    outputId: string,
+    userId: string,
+  ): Promise<
+    | { kind: 'redirect'; url: string }
+    | { kind: 'stream'; buffer: Buffer; contentType: string; fileName: string }
+  > {
+    const generation = await this.prisma.generation.findFirst({
+      where: { id: generationId, userId },
+      select: { id: true },
+    });
+    if (!generation) {
+      throw new NotFoundError('Génération introuvable.');
+    }
+
+    const output = await this.prisma.output.findFirst({
+      where: { id: outputId, generationId },
+      select: {
+        id: true,
+        format: true,
+        storageKey: true,
+        slideOrder: true,
+        expiresAt: true,
+        size: true,
+        available: true,
+        createdAt: true,
+      },
+    });
+    if (!output) {
+      throw new NotFoundError('Fichier introuvable.');
+    }
+
+    const row = output as OutputRow;
+    const now = Date.now();
+    if (isExpired(row, now)) {
+      throw new FileExpiredError('Ce fichier a expiré.');
+    }
+    if (!row.available || !row.storageKey) {
+      throw new FileUnavailableError('Ce fichier est indisponible.');
+    }
+
+    const storage = this.storage();
+    if (storage.kind === 'supabase') {
+      return { kind: 'redirect', url: await storage.getSignedUrl(row.storageKey) };
+    }
+
+    const buffer = await storage.getObject(row.storageKey);
+    if (!buffer) {
+      await this.prisma.output
+        .updateMany({ where: { id: row.id }, data: { available: false } })
+        .catch(() => undefined);
+      throw new FileUnavailableError('Ce fichier est indisponible.');
+    }
+    return {
+      kind: 'stream',
+      buffer,
+      contentType: OUTPUT_CONTENT_TYPES[row.format] ?? 'application/octet-stream',
+      fileName: outputFileName(row),
+    };
   }
 
   async hasInProgress(userId: string): Promise<boolean> {

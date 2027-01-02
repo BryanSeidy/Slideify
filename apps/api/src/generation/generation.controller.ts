@@ -6,7 +6,14 @@ import {
   Param,
   UseGuards,
   Req,
+  Res,
 } from '@nestjs/common';
+/** Minimal structural response surface (avoids a direct express type dependency). */
+interface DownloadResponse {
+  redirect(url: string): void;
+  setHeader(name: string, value: string): void;
+  send(body: Buffer): void;
+}
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt.guard';
 import { GenerationService } from './generation.service';
@@ -88,5 +95,52 @@ export class GenerationController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   async history(@Req() req: { user: { userId: string } }) {
     return this.generationService.history(req.user.userId);
+  }
+
+  @Get(':id/outputs')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List downloadable outputs of a generation' })
+  @ApiResponse({ status: 200, description: 'Outputs listed' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 404, description: 'Generation not found' })
+  async listOutputs(
+    @Param('id') id: string,
+    @Req() req: { user: { userId: string } },
+  ) {
+    return this.generationService.listOutputs(id, req.user.userId);
+  }
+
+  @Get(':id/outputs/:outputId/download')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Download an output file (ownership checked)' })
+  @ApiResponse({ status: 200, description: 'File streamed' })
+  @ApiResponse({ status: 302, description: 'Redirect to a freshly signed URL' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 404, description: 'Generation or file not found' })
+  @ApiResponse({ status: 410, description: 'File expired' })
+  async downloadOutput(
+    @Param('id') id: string,
+    @Param('outputId') outputId: string,
+    @Req() req: { user: { userId: string } },
+    @Res() res: DownloadResponse,
+  ) {
+    const result = await this.generationService.getOutputForDownload(
+      id,
+      outputId,
+      req.user.userId,
+    );
+    if (result.kind === 'redirect') {
+      res.redirect(result.url);
+      return;
+    }
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${result.fileName}"`,
+    );
+    res.setHeader('Content-Length', String(result.buffer.length));
+    res.send(result.buffer);
   }
 }

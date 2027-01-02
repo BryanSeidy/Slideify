@@ -87,6 +87,18 @@ export class InvalidEmailError extends HttpError {
   }
 }
 
+export class FileExpiredError extends HttpError {
+  constructor(message = 'Ce fichier a expiré.') {
+    super(ErrorCode.FILE_EXPIRED, message, HttpStatus.GONE);
+  }
+}
+
+export class FileUnavailableError extends HttpError {
+  constructor(message = 'Ce fichier est temporairement indisponible.') {
+    super(ErrorCode.FILE_UNAVAILABLE, message, HttpStatus.NOT_FOUND);
+  }
+}
+
 export class InvalidPasswordError extends HttpError {
   constructor(message = 'Le mot de passe doit contenir entre 8 et 128 caractères.') {
     super(ErrorCode.INVALID_PASSWORD, message, HttpStatus.BAD_REQUEST);

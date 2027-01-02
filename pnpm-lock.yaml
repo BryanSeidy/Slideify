@@ -184,6 +184,9 @@ importers:
       '@slideify/llm':
         specifier: 'workspace:'
         version: link:../../packages/llm
+      '@slideify/renderer':
+        specifier: 'workspace:'
+        version: link:../../packages/renderer
       '@slideify/schema':
         specifier: 'workspace:'
         version: link:../../packages/schema
