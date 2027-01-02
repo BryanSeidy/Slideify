@@ -456,6 +456,63 @@ describe('M008 HTML escaping', () => {
   });
 });
 
+describe('M008 PNG/PDF presentation context — real total, concluding style only on last slide', () => {
+  const sectionsOf = (html: string): string[] => html.match(/<section[\s\S]*?<\/section>/g) ?? [];
+  const countersOf = (html: string): string[] =>
+    [...html.matchAll(/<span class="counter">([^<]+)<\/span>/g)].map((m) => m[1].trim());
+
+  it.each([6, 10])('carousel of %i slides: full document counters 1/%i … %i/%i, conclusion style only on last', (n) => {
+    const slides = Array.from({ length: n }, (_, i) => ({
+      order: i + 1,
+      title: `Slide ${i + 1}`,
+      body: `Body ${i + 1}`,
+    }));
+    const html = renderer.buildSlidesHtml(slides);
+    const sections = sectionsOf(html);
+
+    expect(sections).toHaveLength(n);
+    expect(countersOf(html)).toEqual(Array.from({ length: n }, (_, i) => `${i + 1} / ${n}`));
+    sections.forEach((section, i) => {
+      if (i === n - 1) {
+        expect(section).toContain('slide--last');
+      } else {
+        expect(section).not.toContain('slide--last');
+      }
+    });
+    expect(html.match(/slide--last/g)).toHaveLength(1 + 2); // class attr + 2 CSS rules (.slide--last .accent / .kicker)
+  });
+
+  it('individual PNG documents (single section) carry the REAL carousel total, identical to the PDF sections', () => {
+    for (const n of [6, 10]) {
+      const slides = Array.from({ length: n }, (_, i) => ({
+        order: i + 1,
+        title: `Titre ${i + 1}`,
+        body: `Corps ${i + 1} avec accents éèê.`,
+      }));
+      const fullSections = sectionsOf(renderer.buildSlidesHtml(slides));
+
+      slides.forEach((slide, i) => {
+        // Exactly what renderCarousel() does for each PNG.
+        const single = renderer.buildSlidesHtml([slide], n);
+        const singleSections = sectionsOf(single);
+        expect(singleSections).toHaveLength(1);
+        // Same presentation context as the corresponding PDF page section.
+        expect(singleSections[0]).toBe(fullSections[i]);
+        expect(countersOf(single)).toEqual([`${i + 1} / ${n}`]);
+        if (i === n - 1) {
+          expect(singleSections[0]).toContain('slide--last');
+        } else {
+          expect(singleSections[0]).not.toContain('slide--last');
+        }
+      });
+      // Regression guard for the P1 finding: without the real total, slide 1
+      // of a single-section document was wrongly styled as the last slide.
+      expect(sectionsOf(renderer.buildSlidesHtml([slides[0]], n))[0]).not.toContain('slide--last');
+      expect(countersOf(renderer.buildSlidesHtml([slides[0]], n))).toEqual([`1 / ${n}`]);
+    }
+  });
+});
+
 describe('M008 local storage — traversal-proof', () => {
   it('roundtrip works and malicious keys are rejected without escaping', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slideify-storage-'));
@@ -832,6 +889,17 @@ realDescribe('M008 real rendering — Puppeteer/Chromium 1080x1350, PDF 4:5, ZIP
     const info = renderer.getPdfInfo(rendered.pdf);
     expect(info.pages).toBe(6);
     expect(renderer.pdfHasRatio(info, 1080 / 1350)).toBe(true);
+
+    // PNG individual documents carry the same presentation context (real
+    // total X/6, conclusion style only on slide 6) as the PDF pages.
+    const fullSections = renderer.buildSlidesHtml(slides).match(/<section[\s\S]*?<\/section>/g) ?? [];
+    expect(fullSections).toHaveLength(6);
+    slides.forEach((slide, i) => {
+      const singleSections = renderer.buildSlidesHtml([slide], slides.length).match(/<section[\s\S]*?<\/section>/g) ?? [];
+      expect(singleSections).toEqual([fullSections[i]]);
+      expect(singleSections[0]).toContain(`<span class="counter">${i + 1} / 6</span>`);
+      expect(singleSections[0].includes('slide--last')).toBe(i === 5);
+    });
 
     const zip = renderer.createZip(rendered.pngs.map((png: Buffer, i: number) => ({ name: renderer.slideFileName(i + 1), data: png })));
     const entries = readZipEntries(zip);

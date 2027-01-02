@@ -85,9 +85,14 @@ function slideSection(slide: Slide, total: number): string {
  * One self-contained HTML document holding every slide (one `.slide` section
  * per page). All user/LLM content — including the `<title>` — is escaped.
  * No external network resource is referenced.
+ *
+ * `total` is the REAL carousel size, independent of how many sections this
+ * document contains: individual PNG rendering passes the full carousel total
+ * so counters (X/N) and the concluding-slide style match the PDF exactly.
+ * Defaults to `slides.length` (the PDF case, where every slide is present).
  */
-export function buildSlidesHtml(slides: Slide[]): string {
-  const total = slides.length;
+export function buildSlidesHtml(slides: Slide[], total?: number): string {
+  const effectiveTotal = total ?? slides.length;
   const title = slides[0] ? escapeHtml(slides[0].title) : 'Slideify';
   return `<!DOCTYPE html>
 <html lang="fr">
@@ -98,7 +103,7 @@ export function buildSlidesHtml(slides: Slide[]): string {
   <style>${CSS}</style>
 </head>
 <body>
-${slides.map((s) => slideSection(s, total)).join('\n')}
+${slides.map((s) => slideSection(s, effectiveTotal)).join('\n')}
 </body>
 </html>`;
 }
@@ -145,7 +150,8 @@ export async function renderCarousel(slides: Slide[]): Promise<RenderedCarousel>
 
     const pngs: Buffer[] = [];
     for (const slide of slides) {
-      await page.setContent(buildSlidesHtml([slide]), { waitUntil: 'load', timeout: PAGE_TIMEOUT_MS });
+      // Real carousel total: counters X/N and conclusion style must match the PDF pages.
+      await page.setContent(buildSlidesHtml([slide], slides.length), { waitUntil: 'load', timeout: PAGE_TIMEOUT_MS });
       const buffer = await page.screenshot({ type: 'png', clip: { x: 0, y: 0, width: SLIDE_WIDTH, height: SLIDE_HEIGHT } });
       const png = Buffer.from(buffer);
       if (!hasPngDimensions(png, SLIDE_WIDTH, SLIDE_HEIGHT)) {
